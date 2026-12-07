@@ -248,7 +248,8 @@ import kotlin.math.abs
  * using wildcard if needed"): real MIME types (contain '/')
  * go to the intent as type + EXTRA_MIME_TYPES (all of them,
  * nothing in the accept list is dropped); when there is no
- * real MIME type at all, the type is "*/*" so the file shows.
+ * real MIME type at all, the type is the all-files wildcard
+ * so the file shows.
  * The prompt type is respected too: SINGLE allows one file,
  * MULTIPLE several (the old code always allowed multiple).
  * prompt.confirm(context, uris) is unchanged — it already
