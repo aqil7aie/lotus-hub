@@ -208,6 +208,54 @@ import kotlin.math.abs
  * pre-fill stays file:// — translation happens at load
  * time. A file:// load failure no longer bounces to the
  * Hub; the file view stays open so Aqil sees the error.
+ * v0.5.5 (desktop mode + save-file import, Aqil's 2026-12-08
+ * request): (1) a "Desktop" button inside the floating zoom
+ * panel, next to +/-. One tap switches the page to desktop
+ * mode like Chrome, a second tap on the same button reverts
+ * to mobile. Research first (checklist step 0), from Mozilla:
+ * GeckoSessionSettings has BOTH flags and both must be set
+ * together — VIEWPORT_MODE_DESKTOP renders the 980 CSS px
+ * desktop viewport regardless of the page's <meta> viewport,
+ * USER_AGENT_MODE_DESKTOP sends the desktop UA, and viewport
+ * alone gets the page redirected back to its mobile version
+ * (Bugzilla 1803740; GeckoView CHANGELOG v66: the desktop
+ * viewport is no longer set by USER_AGENT_MODE_DESKTOP).
+ * Both are mutable setters on the live session
+ * (setUserAgentMode/setViewportMode, verified against the
+ * 158 AAR), so no new session is needed — the exact Fenix
+ * pattern (GeckoEngineSession.toggleDesktopMode, Bug 1917174):
+ * set both on geckoSession.settings, then reload. Fenix
+ * reloads the original non-mobile URL when enabling; the
+ * shell's pages (ST server, 127.0.0.1 games) never redirect
+ * to a mobile host, so a plain session.reload() is the
+ * correct equivalent. The mode persists in prefs and is
+ * applied at session creation, so a restart keeps it; the
+ * button is orange while desktop is on, white while off.
+ * Works on game pages too: it is a session setting, not a
+ * content script, so the file-scheme permission gate that
+ * killed the v0.5.4 zoom-file extension (bug 2034168) does
+ * not apply. The CSS zoom is untouched and independent.
+ * (2) Save-file import: a game's <input type=file
+ * accept=".sav"> can now actually pick the save file. Cause:
+ * Gecko passes the accept list VERBATIM in
+ * FilePrompt.mimeTypes — extension tokens arrive as ".sav"/
+ * ".pdf", not MIME types (mozilla-central Bug 1553603 test:
+ * mimeTypes[1] == ".pdf") — and the old code fed the FIRST
+ * entry straight into the chooser's type, so accept=".sav"
+ * filtered the picker by the literal string ".sav" and the
+ * save file was unpickable. Fix, following Mozilla's own
+ * geckoview_example ("merge all given MIME types into one,
+ * using wildcard if needed"): real MIME types (contain '/')
+ * go to the intent as type + EXTRA_MIME_TYPES (all of them,
+ * nothing in the accept list is dropped); when there is no
+ * real MIME type at all, the type is "*/*" so the file shows.
+ * The prompt type is respected too: SINGLE allows one file,
+ * MULTIPLE several (the old code always allowed multiple).
+ * prompt.confirm(context, uris) is unchanged — it already
+ * hands the picked file to the page. No File System Access
+ * API (showOpenFilePicker): GeckoView does not expose it,
+ * so a game using it cannot be fixed from the app side;
+ * the classic <input type=file> path is the one that works.
  * v0.5.4 (open URL + smaller zoom, Aqil's 2026-11-09
  * request): (1) the zoom button shrinks 48dp -> 36dp
  * (Aqil: the icon was a bit big); the +/- panel and the
@@ -306,6 +354,11 @@ class MainActivity : Activity() {
     private lateinit var zoomPlus: Button
     private lateinit var zoomMinus: Button
     private lateinit var zoomLabel: TextView
+    // v0.5.5 desktop mode: the button inside the zoom panel
+    // (see updateDesktopButton). The mode itself is a
+    // session setting, persisted in prefs.
+    private lateinit var zoomDesktop: Button
+    private var desktopMode = false
     private var zoomFactor = 1.0f
     private var zoomPort: WebExtension.Port? = null
     private var zoomPanelShown = false
@@ -652,6 +705,7 @@ class MainActivity : Activity() {
         zoomPlus = findViewById(R.id.zoomPlus)
         zoomMinus = findViewById(R.id.zoomMinus)
         zoomLabel = findViewById(R.id.zoomLabel)
+        zoomDesktop = findViewById(R.id.zoomDesktop)
         setupZoomFab()
         urlButton = findViewById(R.id.urlButton)
         urlBar = findViewById(R.id.urlBar)
@@ -675,6 +729,10 @@ class MainActivity : Activity() {
 
         // Smoothness levers (see KDoc): input auto-zoom off, automatic
         // font-size adjustment off; mobile viewport + mobile UA locked in.
+        // v0.5.5: unless desktop mode was persisted — then the
+        // session starts in desktop mode, so a restart keeps it.
+        val desktopPersisted = prefs.getBoolean(KEY_DESKTOP, false)
+        desktopMode = desktopPersisted
         val runtimeSettings = GeckoRuntimeSettings.Builder()
             .inputAutoZoomEnabled(false)
             .automaticFontSizeAdjustment(false)
@@ -682,8 +740,14 @@ class MainActivity : Activity() {
         val runtime = GeckoRuntime.create(this, runtimeSettings)
         val settings = GeckoSessionSettings.Builder()
             .allowJavascript(true)
-            .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
-            .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+            .viewportMode(
+                if (desktopPersisted) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            )
+            .userAgentMode(
+                if (desktopPersisted) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            )
             .build()
         session = GeckoSession(settings)
         session.open(runtime)
@@ -932,9 +996,25 @@ class MainActivity : Activity() {
             // itself, so <input type=file> (ST's attach button)
             // silently did nothing — the same family as the select
             // defect. Open the system chooser; the chosen URIs go
-            // back through prompt.confirm. Multiple allowed so one
-            // picker covers single and multiple inputs; camera
-            // capture inputs fall back to the chooser too.
+            // back through prompt.confirm. Camera capture inputs
+            // fall back to the chooser too.
+            // v0.5.5 save-file import: Gecko passes the page's
+            // accept list VERBATIM in mimeTypes — extension tokens
+            // arrive as ".sav"/".pdf", not as MIME types (Bug
+            // 1553603 test: mimeTypes[1] == ".pdf"). The old code
+            // fed the FIRST entry straight into the chooser's
+            // type, so accept=".sav" filtered the picker by the
+            // literal string ".sav" and the save file was
+            // unpickable. Split the list: real MIME types
+            // (contain '/') go to the intent as type +
+            // EXTRA_MIME_TYPES (all of them, so nothing in the
+            // accept list is dropped); when there is no real MIME
+            // type at all, the type is "*/*" so the file shows
+            // (Mozilla's own geckoview_example: "merge all given
+            // MIME types into one, using wildcard if needed").
+            // The prompt type is respected too: SINGLE allows one
+            // file, MULTIPLE several — the old code always
+            // allowed multiple.
             override fun onFilePrompt(
                 session: GeckoSession,
                 prompt: PromptDelegate.FilePrompt
@@ -942,10 +1022,26 @@ class MainActivity : Activity() {
                 val result = GeckoResult<PromptResponse>()
                 filePromptResult = result
                 filePrompt = prompt
+                val mimeTypes = prompt.mimeTypes
+                    ?.mapNotNull { it.takeIf { s -> s.isNotBlank() } }
+                    .orEmpty()
+                val realTypes = mimeTypes.filter { "/" in it }
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    type = prompt.mimeTypes?.firstOrNull()
-                        ?.takeIf { it.isNotBlank() } ?: "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    if (realTypes.isNotEmpty()) {
+                        type = realTypes.first()
+                        if (realTypes.size > 1) {
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                realTypes.toTypedArray()
+                            )
+                        }
+                    } else {
+                        type = "*/*"
+                    }
+                    putExtra(
+                        Intent.EXTRA_ALLOW_MULTIPLE,
+                        prompt.type == PromptDelegate.FilePrompt.Type.MULTIPLE
+                    )
                     addCategory(Intent.CATEGORY_OPENABLE)
                 }
                 @Suppress("DEPRECATION")
@@ -1557,10 +1653,56 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         zoomFactor = prefs.getFloat(KEY_ZOOM, 1.0f).coerceIn(ZOOM_MIN, ZOOM_MAX)
         zoomLabel.text = "${(zoomFactor * 100).toInt()}%"
+        desktopMode = prefs.getBoolean(KEY_DESKTOP, false)
         dragSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         zoomFab.setOnTouchListener(zoomDragListener)
         zoomPlus.setOnClickListener { setZoomFactor(zoomFactor + ZOOM_STEP) }
         zoomMinus.setOnClickListener { setZoomFactor(zoomFactor - ZOOM_STEP) }
+        // v0.5.5 desktop mode: the button lives inside the
+        // +/- panel, so it only exists over a server/game.
+        // One tap toggles desktop, the next tap reverts.
+        zoomDesktop.setOnClickListener { setDesktopMode(!desktopMode) }
+        updateDesktopButton()
+    }
+
+    // v0.5.5 desktop mode, the Fenix pattern
+    // (GeckoEngineSession.toggleDesktopMode, Bug 1917174):
+    // BOTH flags on the live session, then a reload — the
+    // setters are public on GeckoSessionSettings (verified
+    // against the 158 AAR), so no new session is needed.
+    // Viewport alone is not enough: without the desktop UA
+    // the page redirects back to its mobile version
+    // (Bugzilla 1803740). Fenix reloads the original
+    // non-mobile URL when enabling; the shell's pages never
+    // redirect to a mobile host, so a plain reload is the
+    // correct equivalent. The CSS zoom is independent and
+    // survives the reload (the zoom port re-pushes the
+    // factor on connect). Persisted, so a restart keeps it.
+    private fun setDesktopMode(enabled: Boolean) {
+        desktopMode = enabled
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_DESKTOP, enabled).apply()
+        if (::session.isInitialized) {
+            session.settings.userAgentMode =
+                if (enabled) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            session.settings.viewportMode =
+                if (enabled) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            session.reload()
+        }
+        updateDesktopButton()
+    }
+
+    // The button's state at a glance: orange while desktop is
+    // on (the panel's active accent, like + / -), white while
+    // off. Called on setup, on every toggle, and on every
+    // panel open, so the label can never lie about the mode.
+    private fun updateDesktopButton() {
+        zoomDesktop.setTextColor(
+            if (desktopMode) android.graphics.Color.parseColor("#FF8C42")
+            else android.graphics.Color.WHITE
+        )
     }
 
     // Put the button at its saved spot (fractions of the
@@ -1604,9 +1746,10 @@ class MainActivity : Activity() {
         val parent = zoomFab.parent as? View ?: return
         val pw = parent.width
         val ph = parent.height
-        // Panel size is fixed by the layout (56dp wide; two 48dp
-        // buttons + a label + padding ≈ 136dp tall). Above the
-        // button when there is room, below it when there is not.
+        // Panel size is fixed by the layout (72dp wide; two 48dp
+        // buttons + a label + a ~40dp Desktop button + padding
+        // ≈ 180dp tall). Above the button when there is room,
+        // below it when there is not.
         val panelW = dp(ZOOM_PANEL_W_DP)
         val panelH = dp(ZOOM_PANEL_H_DP)
         var px = zoomFab.x
@@ -1616,6 +1759,9 @@ class MainActivity : Activity() {
         py = py.coerceIn(0f, (ph - panelH).toFloat().coerceAtLeast(0f))
         zoomPanel.x = px
         zoomPanel.y = py
+        // v0.5.5: refresh the Desktop button's state on every
+        // open, so it can never show the wrong mode.
+        updateDesktopButton()
         zoomPanel.visibility = View.VISIBLE
         zoomPanelShown = true
     }
@@ -1693,12 +1839,16 @@ class MainActivity : Activity() {
         private const val KEY_ZOOM = "zoom_factor_v1"
         private const val KEY_ZOOM_X = "zoom_pos_x_v1"
         private const val KEY_ZOOM_Y = "zoom_pos_y_v1"
+        // v0.5.5 desktop mode, persisted like the zoom factor.
+        private const val KEY_DESKTOP = "desktop_mode_v1"
         private const val ZOOM_MIN = 0.5f
         private const val ZOOM_MAX = 2.0f
         private const val ZOOM_STEP = 0.1f
         private const val ZOOM_FAB_DP = 36
-        private const val ZOOM_PANEL_W_DP = 56
-        private const val ZOOM_PANEL_H_DP = 136
+        // v0.5.5: the panel is wider (72dp) so the "Desktop"
+        // label fits, and taller (180dp) for the extra button.
+        private const val ZOOM_PANEL_W_DP = 72
+        private const val ZOOM_PANEL_H_DP = 180
         private const val REQ_FILE = 1001
     }
 }

@@ -187,9 +187,10 @@
         android:textStyle="bold"
         android:visibility="gone" />
 
+    <!-- v0.5.5: 72dp wide (was 56dp) so the "Desktop" label fits. -->
     <LinearLayout
         android:id="@+id/zoomPanel"
-        android:layout_width="56dp"
+        android:layout_width="72dp"
         android:layout_height="wrap_content"
         android:background="@drawable/zoom_fab_bg"
         android:gravity="center"
@@ -224,6 +225,20 @@
             android:text="-"
             android:textColor="#FF8C42"
             android:textSize="24sp"
+            android:textStyle="bold" />
+
+        <!-- v0.5.5 desktop mode: toggles the page between mobile
+             and desktop (desktop UA + 980px viewport) like Chrome's
+             "Desktop site". The text turns orange while desktop is
+             on, white while off — set in code, not here. -->
+        <Button
+            android:id="@+id/zoomDesktop"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:background="@android:color/transparent"
+            android:text="Desktop"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
             android:textStyle="bold" />
     </LinearLayout>
 
