@@ -11,8 +11,8 @@ android {
         applicationId "com.aqil.lotusshell"
         minSdk 26 // GeckoView 158 requires at least 26 (Android 8.0)
         targetSdk 35
-        versionCode 23
-        versionName "0.5.5"
+        versionCode 24
+        versionName "0.5.6"
         // arm64-v8a only: Aqil's phone is arm64, and GeckoView ships
         // ~170MB of native libs PER ABI — a universal APK was 507MB.
         // arm64-only lands near ~180MB. Other ABIs can return later.
@@ -63,4 +63,6 @@ dependencies {
     // Kotlin stdlib comes from AGP 9's built-in Kotlin support — no
     // explicit stdlib line, to avoid version fights with it.
     implementation "org.mozilla.geckoview:geckoview:158.0.20261021001945"
+    // v0.5.6: JVM unit tests for the pure URL/zoom helpers.
+    testImplementation "junit:junit:4.13.2"
 }

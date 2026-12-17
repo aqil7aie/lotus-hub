@@ -1,31 +1,105 @@
-// Lotus Shell page zoom (v0.5.3).
+// Lotus Shell page zoom (v0.5.3 CSS zoom; v0.5.6 viewport zoom).
 //
-// Why this exists: GeckoView exposes no public page-zoom API.
-// fontSizeFactor is text-only, displayDensityOverride has no
-// runtime setter, and PanZoomController only handles gestures.
-// So the shell scales the page itself: a CSS `zoom` on the
-// document element, which scales layout + text + images
-// together. CSS zoom is supported in Firefox 126+ (bug
-// 390936); GeckoView 158 is far newer, so it works here.
-// Applied to the root element on purpose: zoom on a non-root
-// element does not scale rem-based font sizes, but on the
-// root it does (bug 1835345).
+// Why the rewrite: CSS `zoom` on the root only scales the
+// rendered box, it does not change the layout viewport. At 70%
+// the page occupied 70% of the width with a void beside and
+// below it; at 170% it overflowed and the fixed composer fell
+// below the fold — exactly Aqil's 2026-12-17 screenshots.
+// Measured in the zoom lab (Chromium mobile emulation + Firefox,
+// app-shell fixture with header/rail/sidebar/composer):
+//   CSS zoom only      f=0.7 fill 0.70, right gap 123.6px,
+//                      composer gap 274.5px; f=1.7 fill 1.70.
+//   meta viewport      fill 1.00 at 0.7/1.0/1.7, gaps <=0.5px,
+//                      composer pinned, real reflow (cards per
+//                      row 3 @0.7, 1 @1.7), sequential changes
+//                      on one page without reload all fill 1.00.
 //
-// The app pushes the current factor as soon as this port
-// connects, so a fresh page load lands at the right zoom,
-// and again on every +/- tap. The factor lives in the app
-// (SharedPreferences), never here, so there is nothing to
-// keep in sync across navigations.
+// So zoom is now true viewport zoom, like a normal browser:
+//   layoutW = round((desktop ? 980 : baseW) / factor)
+//   scale   = baseW / layoutW
+//   meta    = width=layoutW, initial-scale=scale, + the page's
+//             own other directives preserved.
+// baseW (the phone's CSS width) is visualViewport.width *
+// visualViewport.scale, which is invariant under our own meta
+// changes, so sequential +/- taps and rotation re-derive it
+// safely. Desktop is the same formula with a 980 layout base:
+// at 100% the page lays out at 980 (sidebar and all, Aqil's
+// explicit choice), zooming in narrows the layout and the page
+// reflows like a smaller window instead of overflowing.
+// The app pairs this with USER_AGENT_MODE_DESKTOP but keeps
+// VIEWPORT_MODE_MOBILE, because Gecko's desktop viewport mode
+// ignores the meta entirely and would break this zoom.
+//
+// The app pushes {factor, desktop} as soon as this port
+// connects and on every change; state lives in the app
+// (SharedPreferences), never here.
 (function () {
-    if (window.__lotusZoom) return;
-    window.__lotusZoom = true;
+    if (window.__lotusZoom2) return;
+    window.__lotusZoom2 = true;
 
-    var current = 1;
+    var factor = 1;
+    var desktop = false;
+    var applied = false;
+    var lastBaseW = 0;
 
-    function apply(factor) {
-        current = factor;
-        var el = document.documentElement;
-        if (el) el.style.zoom = String(factor);
+    function baseWidth() {
+        var vv = window.visualViewport;
+        if (vv && vv.width > 0 && vv.scale > 0) {
+            return vv.width * vv.scale;
+        }
+        return window.innerWidth || 0;
+    }
+
+    function apply() {
+        try {
+            // Undo any legacy CSS zoom from the old extension,
+            // which may still be installed after the update.
+            if (document.documentElement) {
+                document.documentElement.style.zoom = "";
+            }
+            var baseW = baseWidth();
+            if (!baseW) return;
+            lastBaseW = baseW;
+            var layoutW = Math.max(
+                200,
+                Math.round((desktop ? 980 : baseW) / factor)
+            );
+            var scale = baseW / layoutW;
+            var meta = document.querySelector('meta[name="viewport"]');
+            if (!meta) {
+                meta = document.createElement("meta");
+                meta.setAttribute("name", "viewport");
+                (document.head || document.documentElement)
+                    .appendChild(meta);
+            }
+            var kept = [];
+            var current = meta.getAttribute("content") || "";
+            current.split(",").forEach(function (part) {
+                var p = part.trim();
+                if (!p) return;
+                var key = p.split("=")[0].trim().toLowerCase();
+                if (key === "width" || key === "initial-scale") return;
+                kept.push(p);
+            });
+            var has = function (key) {
+                return kept.some(function (p) {
+                    return p.split("=")[0].trim().toLowerCase() === key;
+                });
+            };
+            if (!has("viewport-fit")) kept.push("viewport-fit=cover");
+            if (!has("interactive-widget")) {
+                kept.push("interactive-widget=resizes-content");
+            }
+            meta.setAttribute(
+                "content",
+                "width=" + layoutW +
+                    ", initial-scale=" + scale.toFixed(4) +
+                    (kept.length ? ", " + kept.join(", ") : "")
+            );
+            applied = true;
+        } catch (e) {
+            // Zoom must never break the page it runs on.
+        }
     }
 
     var port = null;
@@ -39,14 +113,21 @@
         if (!msg || msg.type !== "zoom-set") return;
         var f = msg.factor;
         if (typeof f !== "number" || !(f > 0)) return;
-        apply(f);
+        factor = Math.min(2, Math.max(0.5, f));
+        desktop = !!msg.desktop;
+        apply();
     });
 
-    // document_start normally has documentElement already; if
-    // it does not, apply once the document exists.
-    if (!document.documentElement) {
-        document.addEventListener("DOMContentLoaded", function () {
-            apply(current);
-        }, { once: true });
+    // Rotation changes the phone's CSS width; re-derive. Our
+    // own meta changes keep baseW invariant, so this cannot
+    // feedback-loop. Keyboard resizes change height only.
+    function onResize() {
+        if (!applied) return;
+        var baseW = baseWidth();
+        if (baseW && Math.abs(baseW - lastBaseW) > 2) apply();
+    }
+    window.addEventListener("resize", onResize);
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", onResize);
     }
 })();

@@ -55,7 +55,7 @@ If you find any error while using the app, leave the error here
 
 ## Notes
 
-- Status: v0.5.4B — local HTML games now load through an embedded 127.0.0.1 server (fixes file:// link taps and +/- zoom on game pages); Open URL bar still takes file:// URLs and hides once the game runs full screen.
+- Status: v0.5.6 — normal-browser fixes: saved username/password no longer ride inside the loaded URL (that broke pages whose own fetch rejected embedded credentials, e.g. Neconyan's /csrf-token); the app answers Gecko's auth prompt for that server's origin only, and saved passwords are Keystore-encrypted. Forced dark window (no white keyboard strip), keyboard shrinks the page view instead of panning it, zoom reflows and fills the width at 70–170%, Desktop is an explicit On/Off toggle that resets zoom, and the floating zoom button is transparent/auto-dimming with Back/Reload/Home. Same package and signing key, higher versionCode: installs as an update over 0.5.5, saved servers and sessions kept.
 - arm64-v8a only: GeckoView ships large native libraries per architecture.
 - Clean-room code: the architecture is informed by Tavernium's own public
   description; no Tavernium code is copied here.
