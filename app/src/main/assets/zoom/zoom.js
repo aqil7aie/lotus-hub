@@ -1,4 +1,5 @@
-// Lotus Shell page zoom (v0.5.3 CSS zoom; v0.5.6 viewport zoom).
+// Lotus Shell page zoom (v0.5.3 CSS zoom; v0.5.6 viewport zoom;
+// v0.5.7 forced keyboard/full-bleed directives, see below).
 //
 // Why the rewrite: CSS `zoom` on the root only scales the
 // rendered box, it does not change the layout viewport. At 70%
@@ -34,8 +35,8 @@
 // connects and on every change; state lives in the app
 // (SharedPreferences), never here.
 (function () {
-    if (window.__lotusZoom2) return;
-    window.__lotusZoom2 = true;
+    if (window.__lotusZoom3) return;
+    window.__lotusZoom3 = true;
 
     var factor = 1;
     var desktop = false;
@@ -79,17 +80,18 @@
                 if (!p) return;
                 var key = p.split("=")[0].trim().toLowerCase();
                 if (key === "width" || key === "initial-scale") return;
+                // v0.5.7: shell policy is forced, not fill-the-gap.
+                // A page declaring resizes-visual (or a non-cover
+                // viewport-fit) brought back the keyboard pan and
+                // the white top strip on Aqil's phone; drop its
+                // values and write ours below, exactly like
+                // viewport-cover.js does at document_start.
+                if (key === "viewport-fit" ||
+                    key === "interactive-widget") return;
                 kept.push(p);
             });
-            var has = function (key) {
-                return kept.some(function (p) {
-                    return p.split("=")[0].trim().toLowerCase() === key;
-                });
-            };
-            if (!has("viewport-fit")) kept.push("viewport-fit=cover");
-            if (!has("interactive-widget")) {
-                kept.push("interactive-widget=resizes-content");
-            }
+            kept.push("viewport-fit=cover");
+            kept.push("interactive-widget=resizes-content");
             meta.setAttribute(
                 "content",
                 "width=" + layoutW +

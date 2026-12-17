@@ -82,6 +82,35 @@ object UrlTools {
         return oa == ob
     }
 
+    /**
+     * v0.5.7 popup policy for Gecko's blocked-popup prompt (the
+     * no-user-gesture path): allow only the shell's own world —
+     * same origin as the opener, a loopback host (Neconyan /
+     * SillyTavern on 127.0.0.1, e.g. Character Library), or
+     * about:blank (window.open("") that the opener then writes
+     * or navigates). Cross-origin auto popups stay blocked.
+     * User-gesture popups never reach this prompt; Gecko sends
+     * them straight to onNewSession.
+     */
+    fun popupAllowed(target: String, openerUrl: String?): Boolean {
+        val t = target.trim()
+        if (t.isEmpty() || t == "about:blank") return true
+        val uri = try {
+            URI(sanitize(t).url)
+        } catch (e: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host == "127.0.0.1" || host == "localhost" ||
+            host == "::1" || host == "[::1]"
+        ) {
+            return true
+        }
+        return openerUrl != null && sameOrigin(openerUrl, t)
+    }
+
     /** Zoom factors live on exact 10% steps, 50%..200%. */
     fun clampZoom(factor: Float): Float {
         val stepped = (factor * 10f).roundToInt() / 10f
