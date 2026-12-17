@@ -171,6 +171,40 @@
         android:layout_height="match_parent"
         android:visibility="gone" />
 
+    <!-- v0.5.7 popup overlay (Aqil: like Neconyan's own library
+         window, and general for any site): a tapped window.open
+         shows HERE, as a layer over the current page — the
+         opener session stays alive underneath, untouched, at
+         the same scroll/state. DONE at the top closes the
+         layer and returns to that exact page. Black surfaces
+         only; no white, no top gap. -->
+    <LinearLayout
+        android:id="@+id/popupOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:elevation="0dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/popupDone"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:background="#333338"
+            android:minHeight="52dp"
+            android:text="DONE"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <org.mozilla.geckoview.GeckoView
+            android:id="@+id/popupGeckoView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+    </LinearLayout>
+
     <!-- v0.5.3 floating zoom: a small draggable button over the
          server view; tapping it opens the +/- zoom panel. Hidden
          in the Hub (native UI, nothing to zoom). Positioned in

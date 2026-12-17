@@ -67,6 +67,33 @@ class UrlToolsTest {
     }
 
     @Test
+    fun popupPolicyAllowsLocalAndSameOriginOnly() {
+        val opener = "http://127.0.0.1:39617/chat"
+        // Neconyan Character Library: loopback, any port.
+        assertTrue(
+            UrlTools.popupAllowed(
+                "http://127.0.0.1:39617/library", opener
+            )
+        )
+        assertTrue(
+            UrlTools.popupAllowed("http://localhost:8080/x", null)
+        )
+        assertTrue(UrlTools.popupAllowed("about:blank", opener))
+        assertTrue(
+            UrlTools.popupAllowed(
+                "https://example.com/pop", "https://example.com/"
+            )
+        )
+        // Cross-origin auto popup: blocked.
+        assertFalse(
+            UrlTools.popupAllowed("https://ads.example/pop", opener)
+        )
+        assertFalse(
+            UrlTools.popupAllowed("javascript:alert(1)", opener)
+        )
+    }
+
+    @Test
     fun zoomClampsToExactSteps() {
         assertEquals(0.7f, UrlTools.clampZoom(0.7000001f), 0.001f)
         assertEquals(0.5f, UrlTools.clampZoom(0.1f), 0.001f)

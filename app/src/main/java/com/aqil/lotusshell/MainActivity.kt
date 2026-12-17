@@ -14,18 +14,21 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -299,6 +302,43 @@ import kotlin.math.abs
  * viewport is never trapped at a phone zoom. Extension ids are
  * bumped (bridge2/zoom2): bundled extensions do not refresh on
  * app update (the v0.4.9 lesson), a new id forces fresh install.
+ * v0.5.7 (keyboard white strip, Aqil's 2026-12-18 screenshot:
+ * much better, but a white strip one status-bar tall across the
+ * top with the keyboard open, page top cut, "something else
+ * rises and goes"): 0.5.6 handled the keyboard TWICE wrong.
+ * (1) The root insets listener CONSUMED the IME/system-bar/
+ * cutout insets — but GeckoView registers its own listener on
+ * the decor root and receives the insets only AFTER child
+ * dispatch, so Gecko was told keyboard height 0 and could not
+ * apply interactive-widget=resizes-content at all; it fell back
+ * to visual-viewport panning, cutting the page top. (2) The
+ * manual bottomMargin shrink then fought that pan, and the
+ * strip it exposed was Gecko's own surface: GeckoView's inner
+ * SurfaceViewWrapper and compositor clear color default to
+ * WHITE, and setBackgroundColor on the outer view never reaches
+ * them. Fix, the Fenix way: insets are forwarded to Gecko
+ * UNCONSUMED, the manual margin shrink is gone (adjustResize +
+ * Gecko's own interactive-widget handling shrink the layout
+ * viewport, composer on the keyboard, top unmoved), the
+ * directives are FORCED by both scripts (a page declaring
+ * resizes-visual no longer wins), coverUntilFirstPaint(BLACK)
+ * + compositor clear color BLACK make every unpainted Gecko
+ * surface black, system bars are black (never transparent) and
+ * re-hidden if the keyboard resurrects them. Extension ids
+ * bumped again (bridge3/zoom3) so the forced scripts land.
+ * Also v0.5.7 (popups, Aqil's 2026-12-18 screenshot: Neconyan
+ * Character Library said "Popup blocked"): the shell never
+ * implemented NavigationDelegate.onNewSession, whose default
+ * returns null, so window.open() returned null. Now a tapped
+ * popup on ANY site opens as an overlay layer (second
+ * GeckoView + DONE bar) over the current page: the opener
+ * session stays alive underneath untouched, DONE or system
+ * Back closes the layer first and returns to the same page
+ * at the same state, window.close() does the same, nested
+ * popups stack in the layer, and Gecko's blocked-popup
+ * prompt allows only same-origin/loopback/about:blank so
+ * cross-origin auto popups stay blocked. Usage is one tap:
+ * the library icon opens over the chat, DONE returns.
  * v0.5.4 (open URL + smaller zoom, Aqil's 2026-11-09
  * request): (1) the zoom button shrinks 48dp -> 36dp
  * (Aqil: the icon was a bit big); the +/- panel and the
@@ -353,6 +393,20 @@ class MainActivity : Activity() {
     private lateinit var rootView: View
     private lateinit var geckoView: GeckoView
     private lateinit var session: GeckoSession
+    private lateinit var runtime: GeckoRuntime
+    // v0.5.7 popups: window.open / target=_blank sessions stack
+    // over the main session inside the same GeckoView (Character
+    // Library and friends). Back closes the top popup first,
+    // then history, then the Hub — like a normal browser tab.
+    private val popupStack = mutableListOf<GeckoSession>()
+    private lateinit var popupOverlay: LinearLayout
+    private lateinit var popupGeckoView: GeckoView
+    private lateinit var popupDone: Button
+    private val canGoBackBySession =
+        mutableMapOf<GeckoSession, Boolean>()
+    private val urlBySession = mutableMapOf<GeckoSession, String>()
+    private var bridgeExtension: WebExtension? = null
+    private var zoomExtension: WebExtension? = null
     private lateinit var hubView: LinearLayout
     private var hubHintView: TextView? = null
     private lateinit var hubGridScroll: ScrollView
@@ -368,7 +422,6 @@ class MainActivity : Activity() {
     private lateinit var backButton: Button
     private lateinit var addButton: Button
     private lateinit var formMessage: TextView
-    private var sessionCanGoBack = false
     private var inServerView = false
     // v0.5.4B: true while the current view is a LOCAL game/file
     // (file://, or the local http://127.0.0.1 server that
@@ -420,7 +473,7 @@ class MainActivity : Activity() {
     }
     private var desktopMode = false
     private var zoomFactor = 1.0f
-    private var zoomPort: WebExtension.Port? = null
+    private val zoomPorts = mutableSetOf<WebExtension.Port>()
     private var zoomPanelShown = false
 
     // v0.5.4B: embedded static file server for local HTML
@@ -528,13 +581,15 @@ class MainActivity : Activity() {
         }
 
         override fun onDisconnect(port: WebExtension.Port) {
-            if (port == zoomPort) zoomPort = null
+            zoomPorts.remove(port)
         }
     }
 
     private val zoomMessageDelegate = object : WebExtension.MessageDelegate {
         override fun onConnect(port: WebExtension.Port) {
-            zoomPort = port
+            // One port per page/session (main + popups); the
+            // factor is pushed to all so every window matches.
+            zoomPorts.add(port)
             port.setDelegate(zoomPortDelegate)
             runOnUiThread { sendZoomFactor() }
         }
@@ -583,8 +638,16 @@ class MainActivity : Activity() {
                     v.x = (dragStartX + dx).coerceIn(
                         0f, (parent.width - size).toFloat().coerceAtLeast(0f)
                     )
+                    val minY = if (::popupOverlay.isInitialized &&
+                        popupOverlay.visibility == View.VISIBLE
+                    ) {
+                        dp(60).toFloat()
+                    } else {
+                        0f
+                    }
                     v.y = (dragStartY + dy).coerceIn(
-                        0f, (visibleH - size).toFloat().coerceAtLeast(0f)
+                        minY,
+                        (visibleH - size).toFloat().coerceAtLeast(minY)
                     )
                 }
                 true
@@ -607,6 +670,164 @@ class MainActivity : Activity() {
             }
             else -> false
         }
+    }
+
+
+    // v0.5.7 unified choice dialog, every site: dark, scrollable,
+    // searchable when long, single tap chooses, multiple gets
+    // OK/Cancel, Back or touching outside cancels. Used by both
+    // the DOM select bridge and Gecko's native ChoicePrompt, so
+    // any select/choice list anywhere behaves the same.
+    private fun showChoiceDialog(
+        title: String,
+        labels: List<String>,
+        disabled: List<Boolean>,
+        checked: Set<Int>,
+        multiple: Boolean,
+        onChoose: (List<Int>) -> Unit,
+        onCancel: () -> Unit
+    ): AlertDialog {
+        var finished = false
+        fun finishChoose(indices: List<Int>) {
+            if (finished) return
+            finished = true
+            onChoose(indices)
+        }
+        fun finishCancel() {
+            if (finished) return
+            finished = true
+            onCancel()
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#141414"))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        // Filtered position -> original option index.
+        var visible = labels.indices.toList()
+        val selected = checked.toMutableSet()
+        val listView = ListView(this).apply {
+            setBackgroundColor(Color.parseColor("#141414"))
+            divider = ColorDrawable(Color.parseColor("#2A2A2A"))
+            dividerHeight = 1
+            choiceMode = if (multiple) {
+                ListView.CHOICE_MODE_MULTIPLE
+            } else {
+                ListView.CHOICE_MODE_SINGLE
+            }
+        }
+        fun adapterFor(rows: List<Int>): ArrayAdapter<String> {
+            return object : ArrayAdapter<String>(
+                this,
+                android.R.layout.simple_list_item_checked,
+                rows.map { labels[it] }
+            ) {
+                override fun isEnabled(position: Int): Boolean =
+                    !disabled.getOrElse(rows[position]) { false }
+
+                override fun getView(
+                    position: Int,
+                    convertView: View?,
+                    parent: android.view.ViewGroup
+                ): View {
+                    val view = super.getView(position, convertView, parent)
+                    val original = rows[position]
+                    (view as? TextView)?.apply {
+                        textSize = 17f
+                        setPadding(dp(12), dp(14), dp(12), dp(14))
+                        setTextColor(
+                            when {
+                                disabled.getOrElse(original) { false } ->
+                                    Color.parseColor("#666666")
+                                original in selected ->
+                                    Color.parseColor("#FFB74D")
+                                else -> Color.WHITE
+                            }
+                        )
+                        setBackgroundColor(Color.parseColor("#141414"))
+                    }
+                    return view
+                }
+            }
+        }
+        fun render() {
+            listView.adapter = adapterFor(visible)
+            visible.forEachIndexed { position, original ->
+                listView.setItemChecked(position, original in selected)
+            }
+        }
+        if (labels.size > 8) {
+            val search = EditText(this).apply {
+                hint = "ابحث…"
+                setSingleLine(true)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#888888"))
+                setBackgroundColor(Color.parseColor("#1E1E1E"))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            search.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    t: CharSequence?, a: Int, b: Int, c: Int
+                ) {}
+                override fun onTextChanged(
+                    t: CharSequence?, a: Int, b: Int, c: Int
+                ) {
+                    val q = t?.toString()?.trim()?.lowercase() ?: ""
+                    visible = labels.indices.filter {
+                        q.isEmpty() || labels[it].lowercase().contains(q)
+                    }
+                    render()
+                }
+                override fun afterTextChanged(t: Editable?) {}
+            })
+            container.addView(search)
+        }
+        container.addView(
+            listView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(420)
+            )
+        )
+        render()
+        val firstChecked = visible.indexOfFirst { it in selected }
+        if (firstChecked > 0) listView.setSelection(firstChecked)
+        lateinit var dialog: AlertDialog
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val original = visible[position]
+            if (disabled.getOrElse(original) { false }) {
+                render()
+                return@setOnItemClickListener
+            }
+            if (multiple) {
+                if (original in selected) selected.remove(original)
+                else selected.add(original)
+                render()
+            } else {
+                finishChoose(listOf(original))
+                dialog.dismiss()
+            }
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(container)
+            .setNegativeButton("إلغاء") { dlg, _ ->
+                finishCancel()
+                dlg.dismiss()
+            }
+            .setOnCancelListener { finishCancel() }
+        if (multiple) {
+            builder.setPositiveButton("تم") { dlg, _ ->
+                finishChoose(selected.sorted())
+                dlg.dismiss()
+            }
+        }
+        dialog = builder.create()
+        dialog.window?.setBackgroundDrawable(
+            ColorDrawable(Color.parseColor("#141414"))
+        )
+        dialog.show()
+        return dialog
     }
 
     private fun showJsSelectDialog(json: JSONObject, port: WebExtension.Port) {
@@ -651,35 +872,44 @@ class MainActivity : Activity() {
         }
         val title = json.optString("label").takeIf { it.isNotBlank() }
             ?: "اختر من القائمة"
+        val multiple = json.optBoolean("multiple", false)
+        val disabled = (0 until options.length()).map {
+            options.optJSONObject(it)?.optBoolean("disabled") == true
+        }
+        val checkedSet = if (multiple) {
+            (0 until options.length()).filter {
+                options.optJSONObject(it)?.optBoolean("selected") == true
+            }.toSet()
+        } else if (checked >= 0) setOf(checked) else emptySet()
         jsSelectDialogOpen = true
         pendingSelectPort = port
         pendingSelectId = id
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setSingleChoiceItems(labels, checked) { dlg, which ->
+        fun clearPending() {
+            jsSelectDialogOpen = false
+            pendingSelectPort = null
+            pendingSelectId = -1
+            jsSelectDialog = null
+        }
+        jsSelectDialog = showChoiceDialog(
+            title = title,
+            labels = labels.toList(),
+            disabled = disabled,
+            checked = checkedSet,
+            multiple = multiple,
+            onChoose = { indices ->
                 val reply = JSONObject()
                 reply.put("type", "select-choice")
                 reply.put("id", id)
-                reply.put("index", which)
+                if (multiple) {
+                    reply.put("indices", JSONArray(indices))
+                } else {
+                    reply.put("index", indices.firstOrNull() ?: -1)
+                }
                 port.postMessage(reply)
-                jsSelectDialogOpen = false
-                pendingSelectPort = null
-                pendingSelectId = -1
-                dlg.dismiss()
-            }
-            .setNegativeButton("إلغاء") { dlg, _ ->
-                jsSelectDialogOpen = false
-                pendingSelectPort = null
-                pendingSelectId = -1
-                dlg.dismiss()
-            }
-            .setOnCancelListener {
-                jsSelectDialogOpen = false
-                pendingSelectPort = null
-                pendingSelectId = -1
-            }
-            .show()
-        jsSelectDialog = dialog
+                clearPending()
+            },
+            onCancel = { clearPending() }
+        )
     }
 
     // v0.4.6: the whole screen belongs to the app — status bar
@@ -696,11 +926,46 @@ class MainActivity : Activity() {
     // so the plain hide flags already give the full screen, and the
     // window geometry is exactly v0.4's proven one.
     private fun enableImmersive() {
+        // v0.5.7: bars are black, never transparent (see styles.xml).
+        // Hidden immersive they take no space and the page stays
+        // full-bleed; if the keyboard or a swipe resurrects them,
+        // they show black with light icons, never a white strip.
+        // App-wide, every screen (Hub form included — Aqil's
+        // 2026-12-18 Add Server screenshot showed the same
+        // status-bar-tall white strip with the keyboard open,
+        // no GeckoView involved): the window draws the bar
+        // backgrounds itself, never translucent, always black.
+        @Suppress("DEPRECATION")
+        window.addFlags(
+            android.view.WindowManager.LayoutParams
+                .FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+        )
+        @Suppress("DEPRECATION")
+        window.clearFlags(
+            android.view.WindowManager.LayoutParams
+                .FLAG_TRANSLUCENT_STATUS or
+                android.view.WindowManager.LayoutParams
+                    .FLAG_TRANSLUCENT_NAVIGATION
+        )
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.BLACK
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.BLACK
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             // v0.5.6: modern controller instead of deprecated flags;
             // transient bars by swipe, like a normal browser's
             // fullscreen. No LAYOUT_* geometry is touched.
             val controller = window.insetsController
+            // Light icons on the black bars, never dark-on-light.
+            controller?.setSystemBarsAppearance(
+                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
             controller?.hide(WindowInsets.Type.systemBars())
             controller?.systemBarsBehavior =
                 WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -722,6 +987,8 @@ class MainActivity : Activity() {
     // v0.5.4B: stop the local file server when the activity
     // is destroyed so its 127.0.0.1 port is released.
     override fun onDestroy() {
+        popupStack.forEach { it.close() }
+        popupStack.clear()
         localFileServer?.stop()
         localFileServer = null
         super.onDestroy()
@@ -769,6 +1036,16 @@ class MainActivity : Activity() {
         rootView = findViewById(R.id.rootView)
         rootView.setBackgroundColor(Color.BLACK)
         geckoView = findViewById(R.id.geckoview)
+        popupOverlay = findViewById(R.id.popupOverlay)
+        popupGeckoView = findViewById(R.id.popupGeckoView)
+        popupDone = findViewById(R.id.popupDone)
+        popupGeckoView.setBackgroundColor(Color.BLACK)
+        // DONE closes the top popup layer, back to the opener
+        // page exactly as it was underneath (Aqil's model from
+        // Neconyan's own library window, general for any site).
+        popupDone.setOnClickListener {
+            popupStack.lastOrNull()?.let { closePopup(it) }
+        }
         hubView = findViewById(R.id.hubView)
         hubGridScroll = findViewById(R.id.hubGridScroll)
         hubGridList = findViewById(R.id.hubGridList)
@@ -823,7 +1100,7 @@ class MainActivity : Activity() {
             .inputAutoZoomEnabled(false)
             .automaticFontSizeAdjustment(false)
             .build()
-        val runtime = GeckoRuntime.create(this, runtimeSettings)
+        runtime = GeckoRuntime.create(this, runtimeSettings)
         val settings = GeckoSessionSettings.Builder()
             .allowJavascript(true)
             .viewportMode(
@@ -840,41 +1117,64 @@ class MainActivity : Activity() {
             .build()
         session = GeckoSession(settings)
         session.open(runtime)
+        // v0.5.7: black Gecko surface, not just black outer view.
+        // GeckoView's inner SurfaceViewWrapper and its compositor
+        // clear color both default to WHITE, and the outer view's
+        // background never reaches them — that white surface was
+        // the strip over the page when the keyboard panned it.
+        // coverUntilFirstPaint(BLACK) before setSession records
+        // black as the default cover/clear color; the explicit
+        // setClearColor after keeps it black for every later
+        // unpainted area (keyboard resize, load, cutout).
+        geckoView.coverUntilFirstPaint(android.graphics.Color.BLACK)
         geckoView.setSession(session)
+        session.compositorController.setClearColor(
+            android.graphics.Color.BLACK
+        )
         // v0.4.8: never show white. GeckoView's default background is
         // white, so any area the page does not paint (the cutout strip
         // before the viewport fix lands, or during load) showed as a
         // white band. Black is the only acceptable fallback.
         geckoView.setBackgroundColor(android.graphics.Color.BLACK)
 
-        // v0.5.6 keyboard, handled ONCE at the root (normal
-        // browser behaviour): the GeckoView shrinks by exactly
-        // the keyboard height, so Gecko's layout viewport ends
-        // where the keyboard begins and a fixed composer sits
-        // on top of it. The IME inset is then CONSUMED, so
-        // Gecko does not ALSO pan/shrink its visual viewport —
-        // that double handling was the whole page jumping up
-        // with a white strip over it. The Hub form gets the
-        // same bottom padding so its fields stay reachable.
-        // adjustResize stays in the manifest for pre-30 phones
-        // and as the platform contract Gecko expects.
+        // v0.5.7 keyboard, the Fenix way: Gecko handles it.
+        // 0.5.6 shrank the GeckoView by hand (bottomMargin) and
+        // CONSUMED the IME/system-bar/cutout insets so Gecko
+        // would not "also" react — but GeckoView registers its
+        // own insets listener on the decor root and receives the
+        // insets only AFTER child dispatch, so consumption told
+        // Gecko the keyboard height was 0. It then could not
+        // apply interactive-widget=resizes-content and fell back
+        // to panning the visual viewport: page top cut, white
+        // surface strip over it (Aqil's 2026-12-18 screenshot).
+        // Now: insets are forwarded UNCONSUMED, the view is NOT
+        // shrunk by hand, and adjustResize (mandatory for
+        // interactive-widget, per Mozilla) + Gecko's own IME
+        // handling shrink the LAYOUT viewport, so the fixed
+        // composer sits on the keyboard and the top stays put.
+        // This listener only observes: Hub form padding, zoom
+        // button placement, and re-hiding system bars the
+        // keyboard resurrects. Pre-30 phones keep adjustResize.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             rootView.setOnApplyWindowInsetsListener { _, insets ->
                 val imeBottom = insets.getInsets(
                     WindowInsets.Type.ime()
                 ).bottom
                 imeBottomPx = imeBottom
-                val params = geckoView.layoutParams
-                    as ViewGroup.MarginLayoutParams
-                if (params.bottomMargin != imeBottom) {
-                    params.bottomMargin = imeBottom
-                    geckoView.layoutParams = params
+                // The keyboard can resurrect the status bar over
+                // the page (the white strip was one status-bar
+                // tall). Bars are black now, and immersive is
+                // re-applied so they do not stay over the page.
+                // Hiding systemBars never hides the IME itself.
+                if (imeBottom > 0 &&
+                    insets.isVisible(WindowInsets.Type.statusBars())
+                ) {
+                    enableImmersive()
                 }
                 // Full-bleed page, safe Hub: the Hub keeps a
-                // manual top pad for the cutout/status area,
-                // while the page gets NO system-bar/cutout
-                // inset at all (consumed below), so it paints
-                // edge to edge with no black strip on top.
+                // manual top pad for the cutout/status area and
+                // bottom pad for the keyboard so its fields stay
+                // reachable; the page itself is Gecko's business.
                 val safeTop = insets.getInsets(
                     WindowInsets.Type.statusBars() or
                         WindowInsets.Type.displayCutout()
@@ -893,25 +1193,11 @@ class MainActivity : Activity() {
                     placeZoomFab()
                     if (zoomPanelShown) showZoomPanel()
                 }
-                // Consume IME + system bars + cutout: Gecko
-                // must not reserve a top strip or pan for the
-                // keyboard. The view itself already shrank by
-                // the keyboard height above; bars are hidden
-                // immersive, so the page is full-bleed.
-                WindowInsets.Builder(insets)
-                    .setInsets(
-                        WindowInsets.Type.ime(),
-                        android.graphics.Insets.NONE
-                    )
-                    .setInsets(
-                        WindowInsets.Type.systemBars(),
-                        android.graphics.Insets.NONE
-                    )
-                    .setInsets(
-                        WindowInsets.Type.displayCutout(),
-                        android.graphics.Insets.NONE
-                    )
-                    .build()
+                // Forward EVERYTHING unconsumed: Gecko's own
+                // decor-root listener runs after this dispatch
+                // and must see the real IME height, system bars
+                // and cutout to size its viewports correctly.
+                insets
             }
         }
 
@@ -923,16 +1209,41 @@ class MainActivity : Activity() {
         // never loaded on Aqil's phone; a new id forces a fresh
         // install. The stale extension stays installed but cannot
         // double-attach selects (the DOM attach flag is shared).
+        // v0.5.7: uninstall stale bundled copies from older ids.
+        // They stay installed across updates, race the current
+        // select script for the shared DOM attach flag, and a
+        // stale winner posts taps to a dead port after
+        // preventDefault — Aqil's provider select showed no
+        // options at all. Current ids (bridge3/zoom3) are kept.
+        val staleExtensionIds = setOf(
+            "select-bridge@lotus-shell",
+            "lotus-shell-bridge@lotus-shell",
+            "lotus-shell-bridge2@lotus-shell",
+            "lotus-shell-zoom@lotus-shell",
+            "lotus-shell-zoom2@lotus-shell"
+        )
+        runtime.webExtensionController.list().accept(
+            { extensions ->
+                extensions?.filter { it.id in staleExtensionIds }
+                    ?.forEach { stale ->
+                        runtime.webExtensionController
+                            .uninstall(stale)
+                            .accept({ }, { })
+                    }
+            },
+            { /* list unavailable: versioned attach flag still guards */ }
+        )
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/select-bridge/",
-            "lotus-shell-bridge2@lotus-shell"
+            "lotus-shell-bridge3@lotus-shell"
         ).accept(
             { extension ->
                 extension?.let { ext ->
-                    session.webExtensionController.setMessageDelegate(
-                        ext, selectMessageDelegate, "lotus_shell"
-                    )
+                    bridgeExtension = ext
                     ext.setMessageDelegate(selectMessageDelegate, "lotus_shell")
+                    // Main session + any popup already open.
+                    attachExtensionDelegates(session)
+                    popupStack.forEach { attachExtensionDelegates(it) }
                 }
             },
             { /* bridge unavailable: native fallback stays */ }
@@ -944,14 +1255,14 @@ class MainActivity : Activity() {
         // id, so it installs cleanly on first 0.5.3 launch.
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/zoom/",
-            "lotus-shell-zoom2@lotus-shell"
+            "lotus-shell-zoom3@lotus-shell"
         ).accept(
             { extension ->
                 extension?.let { ext ->
-                    session.webExtensionController.setMessageDelegate(
-                        ext, zoomMessageDelegate, "lotus_zoom"
-                    )
+                    zoomExtension = ext
                     ext.setMessageDelegate(zoomMessageDelegate, "lotus_zoom")
+                    attachExtensionDelegates(session)
+                    popupStack.forEach { attachExtensionDelegates(it) }
                 }
             },
             { /* zoom unavailable: +/- still move the label, page stays 100% */ }
@@ -977,9 +1288,177 @@ class MainActivity : Activity() {
             if (zoomFab.visibility == View.VISIBLE) placeZoomFab()
         }
 
-        session.navigationDelegate = object : NavigationDelegate {
+        attachDelegates(session)
+
+        // v0.5.1 Hub wiring. Empty home = the add form itself; once
+        // a server is saved the home is the card grid with + top-right.
+        addButton.setOnClickListener { showHub(showForm = true) }
+        backButton.setOnClickListener {
+            // Back discards the draft: returning to the form
+            // later must show clean fields, never stale typing.
+            clearForm()
+            showHub(showForm = false)
+        }
+        saveButton.setOnClickListener { saveFromForm(prefs) }
+        connectButton.setOnClickListener { connectCheck() }
+        enterButton.setOnClickListener { enterFromForm() }
+        showHub(showForm = servers.isEmpty())
+
+    }
+
+    // ---- v0.5.1 Hub ----
+
+    private fun loadServers(prefs: android.content.SharedPreferences) {
+        servers.clear()
+        val raw = prefs.getString(KEY_SERVERS, null)
+        if (!raw.isNullOrBlank()) {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                // v0.5.6 migration, data preserved: strip any
+                // credentials embedded in the saved URL into the
+                // user/pass fields, and decrypt the stored
+                // password (legacy plain text passes through and
+                // is re-saved encrypted below).
+                val clean = UrlTools.sanitize(o.optString("url"))
+                val storedUser = o.optString("user")
+                val storedPass = CredentialStore.decrypt(o.optString("pass"))
+                servers.add(
+                    HubServer(
+                        o.optString("name"),
+                        clean.url,
+                        storedUser.ifBlank { clean.user },
+                        storedPass.ifBlank { clean.pass }
+                    )
+                )
+            }
+            // Re-save once so legacy plain passwords and
+            // credential-carrying URLs are rewritten clean.
+            if (servers.isNotEmpty()) persistServers(prefs)
+        }
+        // Legacy migration, RUN ONCE (v0.5.1B fix): the single
+        // pre-0.5.1 saved address becomes one card (empty name ->
+        // the address is its label). The old code re-ran this
+        // whenever the list was empty, so a deleted card rose
+        // from the dead on the next launch. The flag below
+        // closes that resurrection for good.
+        if (!prefs.getBoolean(KEY_MIGRATED, false)) {
+            if (servers.isEmpty()) {
+                val legacy = prefs.getString(KEY_URL, null)
+                if (!legacy.isNullOrBlank()) {
+                    val clean = UrlTools.sanitize(legacy)
+                    servers.add(
+                        HubServer("", clean.url, clean.user, clean.pass)
+                    )
+                }
+            }
+            prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
+            persistServers(prefs)
+        }
+    }
+
+    private fun persistServers(prefs: android.content.SharedPreferences) {
+        val arr = JSONArray()
+        for (s in servers) {
+            val o = JSONObject()
+            o.put("name", s.name)
+            o.put("url", s.url)
+            o.put("user", s.user)
+            o.put("pass", CredentialStore.encrypt(s.pass))
+            arr.put(o)
+        }
+        prefs.edit().putString(KEY_SERVERS, arr.toString()).apply()
+    }
+
+    private fun displayName(server: HubServer): String {
+        return server.name.takeIf { it.isNotBlank() } ?: server.url
+    }
+
+    private fun iconFor(server: HubServer): String {
+        val hay = (server.name + " " + server.url).lowercase()
+        return when {
+            // Neconyan is a CAT (neko/nyan), not a fox —
+            // its own splash screen shows a pixel cat.
+            "neconyan" in hay || "nyan" in hay -> "🐱"
+            "bunny" in hay -> "🐰"
+            "tavern" in hay -> "💬"
+            "opencode" in hay -> "</>"
+            // Nameless card (migrated legacy address): a globe,
+            // not the URL's first letter — "H" from "http://"
+            // meant nothing.
+            server.name.isBlank() -> "🌐"
+            else -> server.name.firstOrNull()?.uppercase() ?: "?"
+        }
+    }
+
+    // v0.5.1B: a fresh form is always clean. Stale typing
+    // surviving a Back, a save, or a delete was the "it saved
+    // by itself" confusion: the fields kept the old values.
+    private fun clearForm() {
+        nameInput.setText("")
+        serverInput.setText("")
+        userInput.setText("")
+        passInput.setText("")
+        formMessage.text = ""
+        editingIndex = -1
+    }
+
+    private fun showFormForEdit(server: HubServer, index: Int) {
+        showHub(showForm = true)
+        nameInput.setText(server.name)
+        serverInput.setText(server.url)
+        userInput.setText(server.user)
+        passInput.setText(server.pass)
+        formMessage.text = ""
+        editingIndex = index
+    }
+
+    // v0.5.2 coach hint: two HIDDEN conditions, both in
+    // prefs (so only wiping app data brings the hint back).
+    // The user never sees counters or explanations — the
+    // quiet disappearance after both gestures is the
+    // teaching. Long-press sets the first, entering a
+    // server sets the second; the hint shows only while
+    // at least one is still unmet.
+    private fun hintDone(prefs: android.content.SharedPreferences): Boolean {
+        return prefs.getBoolean(KEY_HINT_LONG, false) &&
+            prefs.getBoolean(KEY_HINT_ENTER, false)
+    }
+
+    // v0.5.7: every session (main + popups) gets the same
+    // delegates, so auth, selects, file upload, zoom scripts
+    // and popups behave identically in a popup window.
+    private fun attachDelegates(target: GeckoSession) {
+        target.navigationDelegate = object : NavigationDelegate {
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                sessionCanGoBack = canGoBack
+                canGoBackBySession[session] = canGoBack
+            }
+
+            override fun onLocationChange(
+                session: GeckoSession,
+                url: String?,
+                perms: MutableList<
+                    GeckoSession.PermissionDelegate.ContentPermission>,
+                hasUserGesture: Boolean
+            ) {
+                if (url != null) urlBySession[session] = url
+            }
+
+            // v0.5.7 popups: window.open / target=_blank that
+            // Gecko allowed (user tap, or an approved popup
+            // prompt below) asks for a NEW session. Without
+            // this, the default returns null, window.open()
+            // returns null, and Neconyan reports "Popup
+            // blocked. Click here to open the Character
+            // Library." Create the popup session, stack it
+            // over the opener in the same GeckoView, and hand
+            // it back unopened/unloaded — Gecko opens it and
+            // loads the URI itself, preserving window.opener.
+            override fun onNewSession(
+                session: GeckoSession,
+                uri: String
+            ): GeckoResult<GeckoSession> {
+                return GeckoResult.fromValue(createPopupSession())
             }
 
             // v0.5.4B: rewrite file:// navigations to the local
@@ -1033,7 +1512,13 @@ class MainActivity : Activity() {
                 // and bouncing to the Hub hid the error from
                 // Aqil. Stay in the file view so he sees
                 // Gecko's own error page and can go back.
-                if (inServerView && !inLocalFileView) {
+                if (session in popupStack) {
+                    // A dead popup closes back to its opener;
+                    // it must not bounce the whole shell home.
+                    closePopup(session)
+                } else if (session !in popupStack &&
+                    inServerView && !inLocalFileView
+                ) {
                     Toast.makeText(
                         this@MainActivity,
                         "Failed to load — check the server is running.",
@@ -1051,7 +1536,30 @@ class MainActivity : Activity() {
         // taps first with real DOM texts, and this path only runs when
         // the bridge did not (extension missing, or a select the script
         // skipped, e.g. <select multiple>).
-        session.promptDelegate = object : PromptDelegate {
+        target.promptDelegate = object : PromptDelegate {
+            // v0.5.7: Gecko's blocked-popup prompt — a popup
+            // WITHOUT a user gesture. Allow only our own world
+            // (same origin / loopback / about:blank, e.g.
+            // Neconyan Character Library); cross-origin auto
+            // popups stay blocked. Tapped popups never reach
+            // here; they go straight to onNewSession.
+            override fun onPopupPrompt(
+                session: GeckoSession,
+                prompt: PromptDelegate.PopupPrompt
+            ): GeckoResult<PromptResponse> {
+                val opener = urlBySession[session]
+                    ?: pendingAuthServer?.url
+                val allowed = UrlTools.popupAllowed(
+                    prompt.targetUri ?: "", opener
+                )
+                return GeckoResult.fromValue(
+                    prompt.confirm(
+                        if (allowed) AllowOrDeny.ALLOW
+                        else AllowOrDeny.DENY
+                    )
+                )
+            }
+
             override fun onChoicePrompt(
                 session: GeckoSession,
                 prompt: ChoicePrompt
@@ -1086,39 +1594,64 @@ class MainActivity : Activity() {
                 // Some ST selects arrive with blank labels: the rows
                 // exist but carry no text. Fall back to numbered rows
                 // so selection still works, and mark the selected row.
-                val checked = choices.indexOfFirst { it.selected }
-                val labels = choices.mapIndexed { i, choice ->
+                // Optgroup children are flattened with their group
+                // label; multiple-choice prompts keep every checked
+                // row and confirm them all.
+                val flat = mutableListOf<ChoicePrompt.Choice>()
+                val labels = mutableListOf<String>()
+                fun addChoice(choice: ChoicePrompt.Choice, group: String?) {
+                    val children = choice.items
+                    if (!children.isNullOrEmpty()) {
+                        children.forEach {
+                            addChoice(it, choice.label ?: group)
+                        }
+                        return
+                    }
+                    val i = flat.size
+                    flat.add(choice)
                     val text = choice.label?.takeIf { it.isNotBlank() }
-                    if (text != null) text
-                    else if (i == checked) "خيار ${i + 1} (المحدد حالياً)"
-                    else "خيار ${i + 1}"
-                }.toTypedArray()
+                        ?: if (choice.selected) {
+                            "خيار ${i + 1} (المحدد حالياً)"
+                        } else {
+                            "خيار ${i + 1}"
+                        }
+                    labels.add(
+                        if (group.isNullOrBlank()) text
+                        else "$group — $text"
+                    )
+                }
+                choices.forEach { addChoice(it, null) }
+                val multiple =
+                    prompt.type == ChoicePrompt.Type.MULTIPLE
+                val checkedSet = flat.indices
+                    .filter { flat[it].selected }.toSet()
                 nativePromptResult = result
                 nativePrompt = prompt
-                val dialog = AlertDialog.Builder(this@MainActivity)
-                    .setTitle(prompt.title)
-                    .setSingleChoiceItems(labels, checked) { dlg, which ->
-                        result.complete(prompt.confirm(arrayOf(choices[which])))
-                        nativePromptResult = null
-                        nativePrompt = null
-                        nativeSelectDialog = null
-                        dlg.dismiss()
-                    }
-                    .setNegativeButton("إلغاء") { dlg, _ ->
+                fun clearNative() {
+                    nativePromptResult = null
+                    nativePrompt = null
+                    nativeSelectDialog = null
+                }
+                nativeSelectDialog = showChoiceDialog(
+                    title = prompt.title?.takeIf { it.isNotBlank() }
+                        ?: "اختر من القائمة",
+                    labels = labels,
+                    disabled = flat.map { it.disabled },
+                    checked = checkedSet,
+                    multiple = multiple,
+                    onChoose = { indices ->
+                        result.complete(
+                            prompt.confirm(
+                                indices.map { flat[it] }.toTypedArray()
+                            )
+                        )
+                        clearNative()
+                    },
+                    onCancel = {
                         result.complete(prompt.dismiss())
-                        nativePromptResult = null
-                        nativePrompt = null
-                        nativeSelectDialog = null
-                        dlg.dismiss()
+                        clearNative()
                     }
-                    .setOnCancelListener {
-                        result.complete(prompt.dismiss())
-                        nativePromptResult = null
-                        nativePrompt = null
-                        nativeSelectDialog = null
-                    }
-                    .show()
-                nativeSelectDialog = dialog
+                )
                 return result
             }
 
@@ -1267,7 +1800,7 @@ class MainActivity : Activity() {
             }
         }
 
-        session.progressDelegate = object : ProgressDelegate {
+        target.progressDelegate = object : ProgressDelegate {
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 if (success) {
                     // v0.5.4: the game (or folder listing) is
@@ -1298,139 +1831,101 @@ class MainActivity : Activity() {
             }
         }
 
-        // v0.5.1 Hub wiring. Empty home = the add form itself; once
-        // a server is saved the home is the card grid with + top-right.
-        addButton.setOnClickListener { showHub(showForm = true) }
-        backButton.setOnClickListener {
-            // Back discards the draft: returning to the form
-            // later must show clean fields, never stale typing.
-            clearForm()
-            showHub(showForm = false)
+        // window.close() from a popup returns to its opener.
+        target.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onCloseRequest(session: GeckoSession) {
+                if (session in popupStack) closePopup(session)
+            }
         }
-        saveButton.setOnClickListener { saveFromForm(prefs) }
-        connectButton.setOnClickListener { connectCheck() }
-        enterButton.setOnClickListener { enterFromForm() }
-        showHub(showForm = servers.isEmpty())
-
     }
 
-    // ---- v0.5.1 Hub ----
-
-    private fun loadServers(prefs: android.content.SharedPreferences) {
-        servers.clear()
-        val raw = prefs.getString(KEY_SERVERS, null)
-        if (!raw.isNullOrBlank()) {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                // v0.5.6 migration, data preserved: strip any
-                // credentials embedded in the saved URL into the
-                // user/pass fields, and decrypt the stored
-                // password (legacy plain text passes through and
-                // is re-saved encrypted below).
-                val clean = UrlTools.sanitize(o.optString("url"))
-                val storedUser = o.optString("user")
-                val storedPass = CredentialStore.decrypt(o.optString("pass"))
-                servers.add(
-                    HubServer(
-                        o.optString("name"),
-                        clean.url,
-                        storedUser.ifBlank { clean.user },
-                        storedPass.ifBlank { clean.pass }
-                    )
-                )
-            }
-            // Re-save once so legacy plain passwords and
-            // credential-carrying URLs are rewritten clean.
-            if (servers.isNotEmpty()) persistServers(prefs)
+    private fun attachExtensionDelegates(target: GeckoSession) {
+        bridgeExtension?.let { ext ->
+            target.webExtensionController.setMessageDelegate(
+                ext, selectMessageDelegate, "lotus_shell"
+            )
         }
-        // Legacy migration, RUN ONCE (v0.5.1B fix): the single
-        // pre-0.5.1 saved address becomes one card (empty name ->
-        // the address is its label). The old code re-ran this
-        // whenever the list was empty, so a deleted card rose
-        // from the dead on the next launch. The flag below
-        // closes that resurrection for good.
-        if (!prefs.getBoolean(KEY_MIGRATED, false)) {
-            if (servers.isEmpty()) {
-                val legacy = prefs.getString(KEY_URL, null)
-                if (!legacy.isNullOrBlank()) {
-                    val clean = UrlTools.sanitize(legacy)
-                    servers.add(
-                        HubServer("", clean.url, clean.user, clean.pass)
-                    )
+        zoomExtension?.let { ext ->
+            target.webExtensionController.setMessageDelegate(
+                ext, zoomMessageDelegate, "lotus_zoom"
+            )
+        }
+    }
+
+    private fun activeSession(): GeckoSession =
+        popupStack.lastOrNull() ?: session
+
+    private fun activeCanGoBack(): Boolean =
+        canGoBackBySession[activeSession()] ?: false
+
+    // Show a popup session in the OVERLAY GeckoView, black
+    // cover first so the swap can never flash white. The main
+    // GeckoView and its session are never touched: the opener
+    // page stays alive underneath at the same state/scroll.
+    private fun showPopupSession(target: GeckoSession) {
+        popupOverlay.visibility = View.VISIBLE
+        popupGeckoView.coverUntilFirstPaint(Color.BLACK)
+        popupGeckoView.setSession(target)
+        target.compositorController.setClearColor(Color.BLACK)
+        popupGeckoView.requestFocus()
+        sendZoomFactor()
+        // Zoom button must never cover DONE.
+        if (zoomFab.visibility == View.VISIBLE) placeZoomFab()
+    }
+
+    private fun createPopupSession(): GeckoSession {
+        val settings = GeckoSessionSettings.Builder()
+            .allowJavascript(true)
+            .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+            .userAgentMode(
+                if (desktopMode) {
+                    GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                } else {
+                    GeckoSessionSettings.USER_AGENT_MODE_MOBILE
                 }
-            }
-            prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
-            persistServers(prefs)
+            )
+            .build()
+        val popup = GeckoSession(settings)
+        attachDelegates(popup)
+        attachExtensionDelegates(popup)
+        popupStack.add(popup)
+        inServerView = true
+        hubView.visibility = View.GONE
+        geckoView.visibility = View.VISIBLE
+        showPopupSession(popup)
+        showZoomFab()
+        return popup
+    }
+
+    private fun closePopup(popup: GeckoSession) {
+        if (!popupStack.remove(popup)) return
+        canGoBackBySession.remove(popup)
+        urlBySession.remove(popup)
+        val next = popupStack.lastOrNull()
+        if (next != null) {
+            // Nested popup: reveal the one below it.
+            showPopupSession(next)
+        } else {
+            // Last popup: drop the layer; the opener page is
+            // already there underneath, exactly as left.
+            popupOverlay.visibility = View.GONE
+            popupGeckoView.releaseSession()
+            geckoView.requestFocus()
         }
+        popup.close()
     }
 
-    private fun persistServers(prefs: android.content.SharedPreferences) {
-        val arr = JSONArray()
-        for (s in servers) {
-            val o = JSONObject()
-            o.put("name", s.name)
-            o.put("url", s.url)
-            o.put("user", s.user)
-            o.put("pass", CredentialStore.encrypt(s.pass))
-            arr.put(o)
+    private fun closeAllPopups() {
+        if (popupStack.isEmpty()) return
+        val closing = popupStack.toList()
+        popupStack.clear()
+        closing.forEach {
+            canGoBackBySession.remove(it)
+            urlBySession.remove(it)
         }
-        prefs.edit().putString(KEY_SERVERS, arr.toString()).apply()
-    }
-
-    private fun displayName(server: HubServer): String {
-        return server.name.takeIf { it.isNotBlank() } ?: server.url
-    }
-
-    private fun iconFor(server: HubServer): String {
-        val hay = (server.name + " " + server.url).lowercase()
-        return when {
-            // Neconyan is a CAT (neko/nyan), not a fox —
-            // its own splash screen shows a pixel cat.
-            "neconyan" in hay || "nyan" in hay -> "🐱"
-            "bunny" in hay -> "🐰"
-            "tavern" in hay -> "💬"
-            "opencode" in hay -> "</>"
-            // Nameless card (migrated legacy address): a globe,
-            // not the URL's first letter — "H" from "http://"
-            // meant nothing.
-            server.name.isBlank() -> "🌐"
-            else -> server.name.firstOrNull()?.uppercase() ?: "?"
-        }
-    }
-
-    // v0.5.1B: a fresh form is always clean. Stale typing
-    // surviving a Back, a save, or a delete was the "it saved
-    // by itself" confusion: the fields kept the old values.
-    private fun clearForm() {
-        nameInput.setText("")
-        serverInput.setText("")
-        userInput.setText("")
-        passInput.setText("")
-        formMessage.text = ""
-        editingIndex = -1
-    }
-
-    private fun showFormForEdit(server: HubServer, index: Int) {
-        showHub(showForm = true)
-        nameInput.setText(server.name)
-        serverInput.setText(server.url)
-        userInput.setText(server.user)
-        passInput.setText(server.pass)
-        formMessage.text = ""
-        editingIndex = index
-    }
-
-    // v0.5.2 coach hint: two HIDDEN conditions, both in
-    // prefs (so only wiping app data brings the hint back).
-    // The user never sees counters or explanations — the
-    // quiet disappearance after both gestures is the
-    // teaching. Long-press sets the first, entering a
-    // server sets the second; the hint shows only while
-    // at least one is still unmet.
-    private fun hintDone(prefs: android.content.SharedPreferences): Boolean {
-        return prefs.getBoolean(KEY_HINT_LONG, false) &&
-            prefs.getBoolean(KEY_HINT_ENTER, false)
+        popupOverlay.visibility = View.GONE
+        popupGeckoView.releaseSession()
+        closing.forEach { it.close() }
     }
 
     private fun showHub(showForm: Boolean) {
@@ -1644,6 +2139,9 @@ class MainActivity : Activity() {
         inServerView = true
         // v0.5.4B: a saved server is remote, never local.
         inLocalFileView = false
+        // v0.5.7: a fresh open starts from the main session;
+        // stale popups from the last server do not carry over.
+        closeAllPopups()
         hubView.visibility = View.GONE
         geckoView.visibility = View.VISIBLE
         session.loadUri(url)
@@ -1762,6 +2260,7 @@ class MainActivity : Activity() {
         // load) or if it is the local http:// server URL.
         inLocalFileView = loadUrl.startsWith("file://") ||
             (localFileServer?.baseUrl?.let { loadUrl.startsWith(it) } == true)
+        closeAllPopups()
         hubView.visibility = View.GONE
         geckoView.visibility = View.VISIBLE
         session.loadUri(loadUrl)
@@ -1917,13 +2416,11 @@ class MainActivity : Activity() {
         // v0.5.6 normal-browser row: Back / Reload / Home,
         // Home returns to the Hub list (the shell's home page).
         zoomBack.setOnClickListener {
-            if (::session.isInitialized && sessionCanGoBack) {
-                session.goBack()
-            }
+            if (::session.isInitialized) goBackOrClosePopup()
             hideZoomPanel()
         }
         zoomReload.setOnClickListener {
-            if (::session.isInitialized) session.reload()
+            if (::session.isInitialized) activeSession().reload()
             hideZoomPanel()
         }
         zoomHome.setOnClickListener {
@@ -1957,12 +2454,17 @@ class MainActivity : Activity() {
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DESKTOP, enabled).apply()
         if (::session.isInitialized) {
-            session.settings.userAgentMode =
-                if (enabled) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
-                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
-            session.settings.viewportMode =
-                GeckoSessionSettings.VIEWPORT_MODE_MOBILE
-            session.reload()
+            (listOf(session) + popupStack).forEach { target ->
+                target.settings.userAgentMode =
+                    if (enabled) {
+                        GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                    } else {
+                        GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+                    }
+                target.settings.viewportMode =
+                    GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            }
+            activeSession().reload()
         }
         updateDesktopButton()
     }
@@ -1998,13 +2500,24 @@ class MainActivity : Activity() {
         // v0.5.6: visible height excludes the keyboard, so the
         // button is never buried under it.
         val visibleH = (ph - imeBottomPx).coerceAtLeast(size)
+        // With a popup open, DONE owns the top 52dp; the zoom
+        // button stays below it, never covering it.
+        val minY = if (::popupOverlay.isInitialized &&
+            popupOverlay.visibility == View.VISIBLE
+        ) {
+            dp(60).toFloat()
+        } else {
+            0f
+        }
         if (fx >= 0f && fy >= 0f) {
             zoomFab.x = (fx * pw).coerceIn(0f, (pw - size).toFloat().coerceAtLeast(0f))
-            zoomFab.y = (fy * ph).coerceIn(0f, (visibleH - size).toFloat().coerceAtLeast(0f))
+            zoomFab.y = (fy * ph).coerceIn(
+                minY, (visibleH - size).toFloat().coerceAtLeast(minY)
+            )
         } else {
             zoomFab.x = (pw - size - dp(16)).toFloat()
-            zoomFab.y = (ph * 0.42f).coerceAtMost(
-                (visibleH - size).toFloat().coerceAtLeast(0f)
+            zoomFab.y = (ph * 0.42f).coerceIn(
+                minY, (visibleH - size).toFloat().coerceAtLeast(minY)
             )
         }
     }
@@ -2076,12 +2589,12 @@ class MainActivity : Activity() {
     }
 
     private fun sendZoomFactor() {
-        val port = zoomPort ?: return
+        if (zoomPorts.isEmpty()) return
         val msg = JSONObject()
         msg.put("type", "zoom-set")
         msg.put("factor", zoomFactor.toDouble())
         msg.put("desktop", desktopMode)
-        port.postMessage(msg)
+        zoomPorts.toList().forEach { it.postMessage(msg) }
     }
 
     @Suppress("DEPRECATION")
@@ -2111,12 +2624,27 @@ class MainActivity : Activity() {
         result.complete(prompt.dismiss())
     }
 
+    // Back order (Aqil's DONE model): an open popup layer
+    // closes FIRST, before any history move in the opener;
+    // only with no popup does Back walk the main page history,
+    // then (caller) the Hub. True when back was consumed here.
+    private fun goBackOrClosePopup(): Boolean {
+        val top = popupStack.lastOrNull()
+        if (top != null) {
+            closePopup(top)
+            return true
+        }
+        if (activeCanGoBack()) {
+            session.goBack()
+            return true
+        }
+        return false
+    }
+
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         if (inServerView) {
-            if (sessionCanGoBack) {
-                session.goBack()
-            } else {
+            if (!goBackOrClosePopup()) {
                 showHub(showForm = false)
             }
         } else if (formShown && servers.isNotEmpty()) {

@@ -3,12 +3,23 @@
     <!-- v0.5.6: forced dark window. The old Material.Light theme made
          the window background white, so any unpainted strip (keyboard
          resize, cutout, load) flashed white in Aqil's eyes. Every
-         surface the window can show is black now. -->
+         surface the window can show is black now.
+         v0.5.7: the system bars themselves are black too, never
+         transparent. The bars stay hidden immersive, so the page is
+         still full-bleed; but when the keyboard (or a swipe) makes
+         the status bar appear, a transparent bar showed whatever
+         unpainted surface sat behind it — the white strip across
+         the top in Aqil's 2026-12-18 screenshot, exactly one
+         status-bar tall. Black bars + black Gecko clear color mean
+         no layer of the window can ever show white. -->
     <style name="Theme.LotusHub" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#000000</item>
         <item name="android:colorBackground">#000000</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:navigationBarDividerColor">#000000</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
         <item name="android:textColorPrimary">#FFFFFF</item>
         <item name="android:textColorSecondary">#AAAAAA</item>
         <item name="android:colorAccent">#FF8C42</item>
