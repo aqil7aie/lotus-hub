@@ -759,6 +759,23 @@ class MainActivity : Activity() {
         // Hidden immersive they take no space and the page stays
         // full-bleed; if the keyboard or a swipe resurrects them,
         // they show black with light icons, never a white strip.
+        // App-wide, every screen (Hub form included — Aqil's
+        // 2026-12-18 Add Server screenshot showed the same
+        // status-bar-tall white strip with the keyboard open,
+        // no GeckoView involved): the window draws the bar
+        // backgrounds itself, never translucent, always black.
+        @Suppress("DEPRECATION")
+        window.addFlags(
+            android.view.WindowManager.LayoutParams
+                .FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+        )
+        @Suppress("DEPRECATION")
+        window.clearFlags(
+            android.view.WindowManager.LayoutParams
+                .FLAG_TRANSLUCENT_STATUS or
+                android.view.WindowManager.LayoutParams
+                    .FLAG_TRANSLUCENT_NAVIGATION
+        )
         @Suppress("DEPRECATION")
         window.statusBarColor = Color.BLACK
         @Suppress("DEPRECATION")
@@ -772,6 +789,12 @@ class MainActivity : Activity() {
             // transient bars by swipe, like a normal browser's
             // fullscreen. No LAYOUT_* geometry is touched.
             val controller = window.insetsController
+            // Light icons on the black bars, never dark-on-light.
+            controller?.setSystemBarsAppearance(
+                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
             controller?.hide(WindowInsets.Type.systemBars())
             controller?.systemBarsBehavior =
                 WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
