@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -19,6 +23,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.text.InputType
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -257,6 +264,41 @@ import kotlin.math.abs
  * API (showOpenFilePicker): GeckoView does not expose it,
  * so a game using it cannot be fixed from the app side;
  * the classic <input type=file> path is the one that works.
+ * v0.5.6 (normal-browser fixes, Aqil's 2026-12-17 order:
+ * "fix it all, like a normal browser, transparent zoom button,
+ * update over the current install, no delete"): (1) AUTH — the
+ * saved username/password no longer ride inside the loaded URL.
+ * Embedded userinfo made the page origin carry credentials and
+ * Neconyan's own fetch died ("Window.fetch: /csrf-token is an
+ * url with embedded credentials"); the app now loads the clean
+ * host and answers Gecko's onAuthPrompt with the saved pair,
+ * only for that server's origin, once — a repeat prompt opens
+ * a native dialog instead of looping. Saved passwords are
+ * Keystore-encrypted at rest, legacy plain values migrate on
+ * first load, cards/sessions/package are untouched so the
+ * update installs over 0.5.5 with data intact. (2) KEYBOARD —
+ * forced dark window (the Light theme's white window background
+ * was the white strip), IME insets handled once at the root:
+ * GeckoView shrinks by the keyboard height and the IME inset is
+ * consumed so Gecko does not also pan the visual viewport;
+ * viewport-cover now also asks for interactive-widget=
+ * resizes-content so the layout viewport follows the shrunken
+ * view and the fixed composer sits on the keyboard, page top
+ * unmoved. (3) ZOOM/DESKTOP — CSS zoom is gone: it scaled the
+ * box without changing the layout viewport (70% = 70% fill +
+ * voids, 170% = overflow, composer below the fold; measured).
+ * Zoom is now meta-viewport width/initial-scale (fill 1.00 at
+ * 70/100/170, real reflow, composer pinned; measured in the
+ * zoom lab, Chromium mobile + Firefox). Desktop keeps the
+ * desktop UA but VIEWPORT_MODE_MOBILE, with the script using
+ * a 980 layout base — Gecko's desktop viewport mode ignores
+ * the meta and would break zoom. The floating button
+ * is transparent and auto-dims, the panel is a translucent
+ * browser pill with Back/Reload/Home, Desktop is an explicit
+ * On/Off toggle that resets zoom to 100% so the 980px desktop
+ * viewport is never trapped at a phone zoom. Extension ids are
+ * bumped (bridge2/zoom2): bundled extensions do not refresh on
+ * app update (the v0.4.9 lesson), a new id forces fresh install.
  * v0.5.4 (open URL + smaller zoom, Aqil's 2026-11-09
  * request): (1) the zoom button shrinks 48dp -> 36dp
  * (Aqil: the icon was a bit big); the +/- panel and the
@@ -308,6 +350,7 @@ import kotlin.math.abs
  *  7. In-app updates with signature + SHA-256 checks (Tavernium-style).
  */
 class MainActivity : Activity() {
+    private lateinit var rootView: View
     private lateinit var geckoView: GeckoView
     private lateinit var session: GeckoSession
     private lateinit var hubView: LinearLayout
@@ -359,6 +402,22 @@ class MainActivity : Activity() {
     // (see updateDesktopButton). The mode itself is a
     // session setting, persisted in prefs.
     private lateinit var zoomDesktop: Button
+    private lateinit var zoomBack: Button
+    private lateinit var zoomReload: Button
+    private lateinit var zoomHome: Button
+    // v0.5.6: current keyboard height, for keeping the floating
+    // button/panel above the keyboard like a browser toolbar.
+    private var imeBottomPx = 0
+    // v0.5.6 auth: the server whose card was opened, so its saved
+    // pair can answer that origin's auth prompt — and only that
+    // origin, only once per open (a wrong password must surface
+    // as a dialog, never an auto-retry loop).
+    private var pendingAuthServer: HubServer? = null
+    private val authAutoTriedOrigins = mutableSetOf<String>()
+    private val fabDimHandler = Handler(Looper.getMainLooper())
+    private val fabDimRunnable = Runnable {
+        if (!zoomPanelShown) zoomFab.alpha = ZOOM_FAB_IDLE_ALPHA
+    }
     private var desktopMode = false
     private var zoomFactor = 1.0f
     private var zoomPort: WebExtension.Port? = null
@@ -500,6 +559,9 @@ class MainActivity : Activity() {
         val parent = v.parent as? View ?: return@OnTouchListener false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // v0.5.6: touch wakes the transparent button.
+                v.alpha = 1.0f
+                fabDimHandler.removeCallbacks(fabDimRunnable)
                 dragStartRawX = event.rawX
                 dragStartRawY = event.rawY
                 dragStartX = v.x
@@ -516,16 +578,19 @@ class MainActivity : Activity() {
                 }
                 if (dragMoved) {
                     val size = dp(ZOOM_FAB_DP)
+                    val visibleH = (parent.height - imeBottomPx)
+                        .coerceAtLeast(size)
                     v.x = (dragStartX + dx).coerceIn(
                         0f, (parent.width - size).toFloat().coerceAtLeast(0f)
                     )
                     v.y = (dragStartY + dy).coerceIn(
-                        0f, (parent.height - size).toFloat().coerceAtLeast(0f)
+                        0f, (visibleH - size).toFloat().coerceAtLeast(0f)
                     )
                 }
                 true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!zoomPanelShown) scheduleFabDim()
                 if (!dragMoved) {
                     toggleZoomPanel()
                 } else {
@@ -631,12 +696,22 @@ class MainActivity : Activity() {
     // so the plain hide flags already give the full screen, and the
     // window geometry is exactly v0.4's proven one.
     private fun enableImmersive() {
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_FULLSCREEN
-            )
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            // v0.5.6: modern controller instead of deprecated flags;
+            // transient bars by swipe, like a normal browser's
+            // fullscreen. No LAYOUT_* geometry is touched.
+            val controller = window.insetsController
+            controller?.hide(WindowInsets.Type.systemBars())
+            controller?.systemBarsBehavior =
+                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                )
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -654,6 +729,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // v0.5.6: black window/decor before anything paints. The
+        // old Light theme's white window background was the white
+        // strip Aqil saw when the keyboard resized the page.
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        window.decorView.setBackgroundColor(Color.BLACK)
         setContentView(R.layout.activity_main)
         // v0.4.7: draw behind the camera cutout. Android's default
         // cutout mode letterboxes the window below the cutout in
@@ -686,6 +766,8 @@ class MainActivity : Activity() {
         }
         enableImmersive()
 
+        rootView = findViewById(R.id.rootView)
+        rootView.setBackgroundColor(Color.BLACK)
         geckoView = findViewById(R.id.geckoview)
         hubView = findViewById(R.id.hubView)
         hubGridScroll = findViewById(R.id.hubGridScroll)
@@ -707,6 +789,9 @@ class MainActivity : Activity() {
         zoomMinus = findViewById(R.id.zoomMinus)
         zoomLabel = findViewById(R.id.zoomLabel)
         zoomDesktop = findViewById(R.id.zoomDesktop)
+        zoomBack = findViewById(R.id.zoomBack)
+        zoomReload = findViewById(R.id.zoomReload)
+        zoomHome = findViewById(R.id.zoomHome)
         setupZoomFab()
         urlButton = findViewById(R.id.urlButton)
         urlBar = findViewById(R.id.urlBar)
@@ -742,8 +827,11 @@ class MainActivity : Activity() {
         val settings = GeckoSessionSettings.Builder()
             .allowJavascript(true)
             .viewportMode(
-                if (desktopPersisted) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
-                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+                // v0.5.6: viewport stays MOBILE even in Desktop
+                // mode — the zoom script drives the meta width
+                // (980 base), because Gecko's desktop viewport
+                // mode ignores the meta and breaks zoom.
+                GeckoSessionSettings.VIEWPORT_MODE_MOBILE
             )
             .userAgentMode(
                 if (desktopPersisted) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
@@ -759,30 +847,71 @@ class MainActivity : Activity() {
         // white band. Black is the only acceptable fallback.
         geckoView.setBackgroundColor(android.graphics.Color.BLACK)
 
-        // v0.5.0B: manual IME handling (the composer's second half).
-        // With decorFits(false) the window no longer shrinks when
-        // the keyboard opens, so adjustResize cannot lift the
-        // composer — that was the whole 0.4.9 breakage. Instead,
-        // every window-inset change sets the GeckoView's bottom
-        // margin to the keyboard height: the view itself shrinks,
-        // Gecko resizes its viewport to the new view size, and
-        // the page's bottom-anchored composer rises above the
-        // keyboard. Keyboard closed -> inset 0 -> margin 0, full
-        // height again. Insets are NOT consumed, so Gecko still
-        // receives them through its own channels. Platform API,
-        // API 30+ only; older phones keep the previous behaviour.
+        // v0.5.6 keyboard, handled ONCE at the root (normal
+        // browser behaviour): the GeckoView shrinks by exactly
+        // the keyboard height, so Gecko's layout viewport ends
+        // where the keyboard begins and a fixed composer sits
+        // on top of it. The IME inset is then CONSUMED, so
+        // Gecko does not ALSO pan/shrink its visual viewport —
+        // that double handling was the whole page jumping up
+        // with a white strip over it. The Hub form gets the
+        // same bottom padding so its fields stay reachable.
+        // adjustResize stays in the manifest for pre-30 phones
+        // and as the platform contract Gecko expects.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            geckoView.setOnApplyWindowInsetsListener { _, insets ->
+            rootView.setOnApplyWindowInsetsListener { _, insets ->
                 val imeBottom = insets.getInsets(
-                    android.view.WindowInsets.Type.ime()
+                    WindowInsets.Type.ime()
                 ).bottom
+                imeBottomPx = imeBottom
                 val params = geckoView.layoutParams
                     as ViewGroup.MarginLayoutParams
                 if (params.bottomMargin != imeBottom) {
                     params.bottomMargin = imeBottom
                     geckoView.layoutParams = params
                 }
-                insets
+                // Full-bleed page, safe Hub: the Hub keeps a
+                // manual top pad for the cutout/status area,
+                // while the page gets NO system-bar/cutout
+                // inset at all (consumed below), so it paints
+                // edge to edge with no black strip on top.
+                val safeTop = insets.getInsets(
+                    WindowInsets.Type.statusBars() or
+                        WindowInsets.Type.displayCutout()
+                ).top
+                if (hubView.paddingBottom != imeBottom ||
+                    hubView.paddingTop != safeTop
+                ) {
+                    hubView.setPadding(
+                        hubView.paddingLeft,
+                        safeTop,
+                        hubView.paddingRight,
+                        imeBottom
+                    )
+                }
+                if (zoomFab.visibility == View.VISIBLE) {
+                    placeZoomFab()
+                    if (zoomPanelShown) showZoomPanel()
+                }
+                // Consume IME + system bars + cutout: Gecko
+                // must not reserve a top strip or pan for the
+                // keyboard. The view itself already shrank by
+                // the keyboard height above; bars are hidden
+                // immersive, so the page is full-bleed.
+                WindowInsets.Builder(insets)
+                    .setInsets(
+                        WindowInsets.Type.ime(),
+                        android.graphics.Insets.NONE
+                    )
+                    .setInsets(
+                        WindowInsets.Type.systemBars(),
+                        android.graphics.Insets.NONE
+                    )
+                    .setInsets(
+                        WindowInsets.Type.displayCutout(),
+                        android.graphics.Insets.NONE
+                    )
+                    .build()
             }
         }
 
@@ -796,7 +925,7 @@ class MainActivity : Activity() {
         // double-attach selects (the DOM attach flag is shared).
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/select-bridge/",
-            "lotus-shell-bridge@lotus-shell"
+            "lotus-shell-bridge2@lotus-shell"
         ).accept(
             { extension ->
                 extension?.let { ext ->
@@ -815,7 +944,7 @@ class MainActivity : Activity() {
         // id, so it installs cleanly on first 0.5.3 launch.
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/zoom/",
-            "lotus-shell-zoom@lotus-shell"
+            "lotus-shell-zoom2@lotus-shell"
         ).accept(
             { extension ->
                 extension?.let { ext ->
@@ -993,6 +1122,90 @@ class MainActivity : Activity() {
                 return result
             }
 
+            // v0.5.6 HTTP auth, normal-browser style: the loaded
+            // URL never carries credentials (embedded userinfo
+            // broke the page's own fetch — Neconyan csrf-token).
+            // When Gecko asks, answer with the opened card's
+            // saved pair ONLY if the prompt's origin is that
+            // server's origin, and only once per open: a second
+            // prompt means the pair was refused, so show a native
+            // dialog (prefilled) instead of looping. No saved
+            // pair -> the same dialog, empty. The password goes
+            // to Gecko for this origin only, never into a URL,
+            // a log, or another origin.
+            override fun onAuthPrompt(
+                session: GeckoSession,
+                prompt: PromptDelegate.AuthPrompt
+            ): GeckoResult<PromptResponse>? {
+                val result = GeckoResult<PromptResponse>()
+                val promptUri = prompt.authOptions.uri ?: ""
+                val promptOrigin = UrlTools.origin(promptUri)
+                val saved = pendingAuthServer
+                if (saved != null && saved.user.isNotBlank() &&
+                    promptOrigin != null &&
+                    UrlTools.sameOrigin(saved.url, promptUri) &&
+                    promptOrigin !in authAutoTriedOrigins
+                ) {
+                    authAutoTriedOrigins.add(promptOrigin)
+                    result.complete(prompt.confirm(saved.user, saved.pass))
+                    return result
+                }
+                // AuthOptions.username is null exactly when the
+                // prompt is password-only (GeckoView API doc).
+                val onlyPassword = prompt.authOptions.username == null
+                val container = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(8), dp(20), 0)
+                }
+                val userField = EditText(this@MainActivity).apply {
+                    hint = "Username"
+                    inputType = InputType.TYPE_CLASS_TEXT
+                    setSingleLine(true)
+                    setText(
+                        prompt.authOptions.username
+                            ?: saved?.user ?: ""
+                    )
+                }
+                val passField = EditText(this@MainActivity).apply {
+                    hint = "Password"
+                    inputType = InputType.TYPE_CLASS_TEXT or
+                        InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    setSingleLine(true)
+                    setText(saved?.pass ?: "")
+                }
+                if (!onlyPassword) container.addView(userField)
+                container.addView(passField)
+                val hostLabel = promptOrigin ?: promptUri
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Sign in")
+                    .setMessage(hostLabel)
+                    .setView(container)
+                    .setPositiveButton("Sign in") { dlg, _ ->
+                        if (onlyPassword) {
+                            result.complete(
+                                prompt.confirm(passField.text.toString())
+                            )
+                        } else {
+                            result.complete(
+                                prompt.confirm(
+                                    userField.text.toString(),
+                                    passField.text.toString()
+                                )
+                            )
+                        }
+                        dlg.dismiss()
+                    }
+                    .setNegativeButton("Cancel") { dlg, _ ->
+                        result.complete(prompt.dismiss())
+                        dlg.dismiss()
+                    }
+                    .setOnCancelListener {
+                        result.complete(prompt.dismiss())
+                    }
+                    .show()
+                return result
+            }
+
             // v0.5.1 file upload: GeckoView draws no file picker
             // itself, so <input type=file> (ST's attach button)
             // silently did nothing — the same family as the select
@@ -1110,15 +1323,26 @@ class MainActivity : Activity() {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                // v0.5.6 migration, data preserved: strip any
+                // credentials embedded in the saved URL into the
+                // user/pass fields, and decrypt the stored
+                // password (legacy plain text passes through and
+                // is re-saved encrypted below).
+                val clean = UrlTools.sanitize(o.optString("url"))
+                val storedUser = o.optString("user")
+                val storedPass = CredentialStore.decrypt(o.optString("pass"))
                 servers.add(
                     HubServer(
                         o.optString("name"),
-                        o.optString("url"),
-                        o.optString("user"),
-                        o.optString("pass")
+                        clean.url,
+                        storedUser.ifBlank { clean.user },
+                        storedPass.ifBlank { clean.pass }
                     )
                 )
             }
+            // Re-save once so legacy plain passwords and
+            // credential-carrying URLs are rewritten clean.
+            if (servers.isNotEmpty()) persistServers(prefs)
         }
         // Legacy migration, RUN ONCE (v0.5.1B fix): the single
         // pre-0.5.1 saved address becomes one card (empty name ->
@@ -1130,7 +1354,10 @@ class MainActivity : Activity() {
             if (servers.isEmpty()) {
                 val legacy = prefs.getString(KEY_URL, null)
                 if (!legacy.isNullOrBlank()) {
-                    servers.add(HubServer("", legacy, "", ""))
+                    val clean = UrlTools.sanitize(legacy)
+                    servers.add(
+                        HubServer("", clean.url, clean.user, clean.pass)
+                    )
                 }
             }
             prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
@@ -1145,7 +1372,7 @@ class MainActivity : Activity() {
             o.put("name", s.name)
             o.put("url", s.url)
             o.put("user", s.user)
-            o.put("pass", s.pass)
+            o.put("pass", CredentialStore.encrypt(s.pass))
             arr.put(o)
         }
         prefs.edit().putString(KEY_SERVERS, arr.toString()).apply()
@@ -1393,13 +1620,25 @@ class MainActivity : Activity() {
     }
 
     private fun openServer(server: HubServer) {
-        val url = withUserInfo(normalize(server.url), server.user, server.pass)
+        // v0.5.6: load the CLEAN host only. Credentials answer
+        // Gecko's auth prompt (onAuthPrompt); they never enter
+        // the URL, where they poisoned the page's fetch origin.
+        val clean = UrlTools.sanitize(server.url)
+        val effective = HubServer(
+            server.name,
+            clean.url,
+            server.user.ifBlank { clean.user },
+            server.pass.ifBlank { clean.pass }
+        )
+        val url = effective.url
+        pendingAuthServer = effective
+        authAutoTriedOrigins.clear()
         // v0.5.2: entering a server fulfills the hint's
         // SECOND hidden condition — from a card tap and
         // from Enter alike, since both demonstrate entering.
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_URL, normalize(server.url))
+            .putString(KEY_URL, url)
             .putBoolean(KEY_HINT_ENTER, true)
             .apply()
         inServerView = true
@@ -1504,7 +1743,17 @@ class MainActivity : Activity() {
         val loadUrl = if (url.startsWith("file://")) {
             toLocalHttpUrl(url) ?: url
         } else {
-            url
+            // v0.5.6: even a typed link never loads with
+            // credentials embedded; they answer the auth
+            // prompt for that origin instead.
+            val clean = UrlTools.sanitize(url)
+            if (clean.user.isNotBlank()) {
+                pendingAuthServer = HubServer(
+                    "", clean.url, clean.user, clean.pass
+                )
+                authAutoTriedOrigins.clear()
+            }
+            clean.url
         }
         hideKeyboard()
         urlInput.clearFocus()
@@ -1522,22 +1771,16 @@ class MainActivity : Activity() {
         showZoomFab()
     }
 
-    private fun withUserInfo(url: String, user: String, pass: String): String {
-        if (user.isBlank()) return url
-        val schemeEnd = url.indexOf("://")
-        if (schemeEnd < 0) return url
-        val scheme = url.substring(0, schemeEnd + 3)
-        val rest = url.substring(schemeEnd + 3)
-        val info = if (pass.isBlank()) user else "$user:$pass"
-        return "$scheme$info@$rest"
-    }
-
     private fun readForm(): HubServer {
+        // v0.5.6: a typed address carrying user:pass@ is split
+        // into clean host + fields, never stored or loaded with
+        // credentials embedded.
+        val clean = UrlTools.sanitize(serverInput.text.toString().trim())
         return HubServer(
             nameInput.text.toString().trim(),
-            normalize(serverInput.text.toString().trim()),
-            userInput.text.toString().trim(),
-            passInput.text.toString().trim()
+            clean.url,
+            userInput.text.toString().trim().ifBlank { clean.user },
+            passInput.text.toString().trim().ifBlank { clean.pass }
         )
     }
 
@@ -1588,7 +1831,8 @@ class MainActivity : Activity() {
             setFormMessage("Server address is required.", false)
             return
         }
-        val url = readForm().url
+        val form = readForm()
+        val url = form.url
         setFormMessage("Connecting…", true)
         Thread {
             var code: Int? = null
@@ -1600,6 +1844,17 @@ class MainActivity : Activity() {
                 conn.readTimeout = 5000
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = false
+                if (form.user.isNotBlank()) {
+                    // Header, never URL userinfo (v0.5.6).
+                    val token = android.util.Base64.encodeToString(
+                        "${form.user}:${form.pass}"
+                            .toByteArray(Charsets.UTF_8),
+                        android.util.Base64.NO_WRAP
+                    )
+                    conn.setRequestProperty(
+                        "Authorization", "Basic $token"
+                    )
+                }
                 conn.connect()
                 code = conn.responseCode
             } catch (e: Exception) {
@@ -1634,11 +1889,7 @@ class MainActivity : Activity() {
     }
 
     private fun normalize(raw: String): String {
-        var url = raw
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            url = "http://$url"
-        }
-        return url
+        return UrlTools.sanitize(raw).url
     }
 
     // ---- v0.5.3 floating zoom ----
@@ -1652,7 +1903,7 @@ class MainActivity : Activity() {
     // showZoomFab() when a server opens.
     private fun setupZoomFab() {
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        zoomFactor = prefs.getFloat(KEY_ZOOM, 1.0f).coerceIn(ZOOM_MIN, ZOOM_MAX)
+        zoomFactor = UrlTools.clampZoom(prefs.getFloat(KEY_ZOOM, 1.0f))
         zoomLabel.text = "${(zoomFactor * 100).toInt()}%"
         desktopMode = prefs.getBoolean(KEY_DESKTOP, false)
         dragSlopPx = ViewConfiguration.get(this).scaledTouchSlop
@@ -1663,6 +1914,22 @@ class MainActivity : Activity() {
         // +/- panel, so it only exists over a server/game.
         // One tap toggles desktop, the next tap reverts.
         zoomDesktop.setOnClickListener { setDesktopMode(!desktopMode) }
+        // v0.5.6 normal-browser row: Back / Reload / Home,
+        // Home returns to the Hub list (the shell's home page).
+        zoomBack.setOnClickListener {
+            if (::session.isInitialized && sessionCanGoBack) {
+                session.goBack()
+            }
+            hideZoomPanel()
+        }
+        zoomReload.setOnClickListener {
+            if (::session.isInitialized) session.reload()
+            hideZoomPanel()
+        }
+        zoomHome.setOnClickListener {
+            hideZoomPanel()
+            showHub(showForm = false)
+        }
         updateDesktopButton()
     }
 
@@ -1680,6 +1947,12 @@ class MainActivity : Activity() {
     // survives the reload (the zoom port re-pushes the
     // factor on connect). Persisted, so a restart keeps it.
     private fun setDesktopMode(enabled: Boolean) {
+        // v0.5.6: switching viewport resets zoom to 100%. The
+        // trap Aqil hit was Desktop's 980px viewport trapped at
+        // a phone zoom (170%) with the sidebar rail filling the
+        // screen, then phone mode trapped at 70% with voids.
+        // Each mode starts at its natural size; zoom after.
+        setZoomFactor(1.0f)
         desktopMode = enabled
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DESKTOP, enabled).apply()
@@ -1688,8 +1961,7 @@ class MainActivity : Activity() {
                 if (enabled) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
             session.settings.viewportMode =
-                if (enabled) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
-                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+                GeckoSessionSettings.VIEWPORT_MODE_MOBILE
             session.reload()
         }
         updateDesktopButton()
@@ -1700,9 +1972,12 @@ class MainActivity : Activity() {
     // off. Called on setup, on every toggle, and on every
     // panel open, so the label can never lie about the mode.
     private fun updateDesktopButton() {
+        // v0.5.6: words, not just colour — "Desktop: On/Off"
+        // can never be misread in a screenshot or bright light.
+        zoomDesktop.text = if (desktopMode) "Desktop: On" else "Desktop: Off"
         zoomDesktop.setTextColor(
-            if (desktopMode) android.graphics.Color.parseColor("#FF8C42")
-            else android.graphics.Color.WHITE
+            if (desktopMode) Color.parseColor("#FF8C42")
+            else Color.WHITE
         )
     }
 
@@ -1720,21 +1995,37 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val fx = prefs.getFloat(KEY_ZOOM_X, -1f)
         val fy = prefs.getFloat(KEY_ZOOM_Y, -1f)
+        // v0.5.6: visible height excludes the keyboard, so the
+        // button is never buried under it.
+        val visibleH = (ph - imeBottomPx).coerceAtLeast(size)
         if (fx >= 0f && fy >= 0f) {
             zoomFab.x = (fx * pw).coerceIn(0f, (pw - size).toFloat().coerceAtLeast(0f))
-            zoomFab.y = (fy * ph).coerceIn(0f, (ph - size).toFloat().coerceAtLeast(0f))
+            zoomFab.y = (fy * ph).coerceIn(0f, (visibleH - size).toFloat().coerceAtLeast(0f))
         } else {
             zoomFab.x = (pw - size - dp(16)).toFloat()
-            zoomFab.y = ph * 0.42f
+            zoomFab.y = (ph * 0.42f).coerceAtMost(
+                (visibleH - size).toFloat().coerceAtLeast(0f)
+            )
         }
     }
 
     private fun showZoomFab() {
         placeZoomFab()
         zoomFab.visibility = View.VISIBLE
+        // v0.5.6 transparent button (Aqil's words): visible on
+        // arrival, then auto-dims so it stops covering content;
+        // touching it or opening the panel restores full alpha.
+        zoomFab.alpha = 1.0f
+        scheduleFabDim()
+    }
+
+    private fun scheduleFabDim() {
+        fabDimHandler.removeCallbacks(fabDimRunnable)
+        fabDimHandler.postDelayed(fabDimRunnable, ZOOM_FAB_DIM_DELAY_MS)
     }
 
     private fun hideZoomFab() {
+        fabDimHandler.removeCallbacks(fabDimRunnable)
         zoomFab.visibility = View.GONE
         hideZoomPanel()
     }
@@ -1747,17 +2038,18 @@ class MainActivity : Activity() {
         val parent = zoomFab.parent as? View ?: return
         val pw = parent.width
         val ph = parent.height
-        // Panel size is fixed by the layout (72dp wide; two 48dp
-        // buttons + a label + a ~40dp Desktop button + padding
-        // ≈ 180dp tall). Above the button when there is room,
-        // below it when there is not.
+        // v0.5.6 translucent browser pill, fixed by the layout
+        // (196dp wide; zoom row + nav row + Desktop toggle
+        // ≈ 150dp tall). Above the button when there is room,
+        // below it when there is not; never under the keyboard.
         val panelW = dp(ZOOM_PANEL_W_DP)
         val panelH = dp(ZOOM_PANEL_H_DP)
-        var px = zoomFab.x
+        val visibleH = (ph - imeBottomPx).coerceAtLeast(panelH)
+        var px = zoomFab.x + dp(ZOOM_FAB_DP) - panelW
         var py = zoomFab.y - panelH - dp(8)
         if (py < 0) py = zoomFab.y + dp(ZOOM_FAB_DP) + dp(8)
         px = px.coerceIn(0f, (pw - panelW).toFloat().coerceAtLeast(0f))
-        py = py.coerceIn(0f, (ph - panelH).toFloat().coerceAtLeast(0f))
+        py = py.coerceIn(0f, (visibleH - panelH).toFloat().coerceAtLeast(0f))
         zoomPanel.x = px
         zoomPanel.y = py
         // v0.5.5: refresh the Desktop button's state on every
@@ -1765,15 +2057,18 @@ class MainActivity : Activity() {
         updateDesktopButton()
         zoomPanel.visibility = View.VISIBLE
         zoomPanelShown = true
+        zoomFab.alpha = 1.0f
+        fabDimHandler.removeCallbacks(fabDimRunnable)
     }
 
     private fun hideZoomPanel() {
         zoomPanel.visibility = View.GONE
         zoomPanelShown = false
+        if (zoomFab.visibility == View.VISIBLE) scheduleFabDim()
     }
 
     private fun setZoomFactor(newFactor: Float) {
-        zoomFactor = newFactor.coerceIn(ZOOM_MIN, ZOOM_MAX)
+        zoomFactor = UrlTools.clampZoom(newFactor)
         zoomLabel.text = "${(zoomFactor * 100).toInt()}%"
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putFloat(KEY_ZOOM, zoomFactor).apply()
@@ -1785,6 +2080,7 @@ class MainActivity : Activity() {
         val msg = JSONObject()
         msg.put("type", "zoom-set")
         msg.put("factor", zoomFactor.toDouble())
+        msg.put("desktop", desktopMode)
         port.postMessage(msg)
     }
 
@@ -1848,8 +2144,12 @@ class MainActivity : Activity() {
         private const val ZOOM_FAB_DP = 36
         // v0.5.5: the panel is wider (72dp) so the "Desktop"
         // label fits, and taller (180dp) for the extra button.
-        private const val ZOOM_PANEL_W_DP = 72
-        private const val ZOOM_PANEL_H_DP = 180
+        private const val ZOOM_PANEL_W_DP = 196
+        private const val ZOOM_PANEL_H_DP = 150
+        // v0.5.6 transparent floating button: idle alpha and
+        // how long it stays fully visible after use.
+        private const val ZOOM_FAB_IDLE_ALPHA = 0.45f
+        private const val ZOOM_FAB_DIM_DELAY_MS = 3500L
         private const val REQ_FILE = 1001
     }
 }

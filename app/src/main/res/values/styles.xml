@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- v0.5.6: forced dark window. The old Material.Light theme made
+         the window background white, so any unpainted strip (keyboard
+         resize, cutout, load) flashed white in Aqil's eyes. Every
+         surface the window can show is black now. -->
+    <style name="Theme.LotusHub" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:colorBackground">#000000</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:textColorPrimary">#FFFFFF</item>
+        <item name="android:textColorSecondary">#AAAAAA</item>
+        <item name="android:colorAccent">#FF8C42</item>
+    </style>
+</resources>

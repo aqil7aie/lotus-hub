@@ -2,6 +2,7 @@ name: Build APKs
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 jobs:
   build:
@@ -15,7 +16,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: 9.3.1
-      - run: gradle :app:assembleDebug
+      - run: gradle :app:testDebugUnitTest :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: lotus-shell-debug
@@ -25,6 +26,8 @@ jobs:
 # secrets, never in chat or files.
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -49,3 +52,20 @@ jobs:
         with:
           name: lotus-shell-release
           path: app/build/outputs/apk/release/*.apk
+      - name: Publish GitHub Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          ASSET="Lotus-Hub-${GITHUB_REF_NAME}.apk"
+          cp "$APK" "$ASSET"
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" \
+              --title "Lotus Hub ${GITHUB_REF_NAME}" \
+              --notes "Update over the current install (same package, same signing key, higher versionCode) — do not delete the old app; saved servers and sessions are kept. See README for the fix list."
+          fi
