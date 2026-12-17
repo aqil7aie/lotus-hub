@@ -16,15 +16,19 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -668,6 +672,164 @@ class MainActivity : Activity() {
         }
     }
 
+
+    // v0.5.7 unified choice dialog, every site: dark, scrollable,
+    // searchable when long, single tap chooses, multiple gets
+    // OK/Cancel, Back or touching outside cancels. Used by both
+    // the DOM select bridge and Gecko's native ChoicePrompt, so
+    // any select/choice list anywhere behaves the same.
+    private fun showChoiceDialog(
+        title: String,
+        labels: List<String>,
+        disabled: List<Boolean>,
+        checked: Set<Int>,
+        multiple: Boolean,
+        onChoose: (List<Int>) -> Unit,
+        onCancel: () -> Unit
+    ): AlertDialog {
+        var finished = false
+        fun finishChoose(indices: List<Int>) {
+            if (finished) return
+            finished = true
+            onChoose(indices)
+        }
+        fun finishCancel() {
+            if (finished) return
+            finished = true
+            onCancel()
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#141414"))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        // Filtered position -> original option index.
+        var visible = labels.indices.toList()
+        val selected = checked.toMutableSet()
+        val listView = ListView(this).apply {
+            setBackgroundColor(Color.parseColor("#141414"))
+            divider = ColorDrawable(Color.parseColor("#2A2A2A"))
+            dividerHeight = 1
+            choiceMode = if (multiple) {
+                ListView.CHOICE_MODE_MULTIPLE
+            } else {
+                ListView.CHOICE_MODE_SINGLE
+            }
+        }
+        fun adapterFor(rows: List<Int>): ArrayAdapter<String> {
+            return object : ArrayAdapter<String>(
+                this,
+                android.R.layout.simple_list_item_checked,
+                rows.map { labels[it] }
+            ) {
+                override fun isEnabled(position: Int): Boolean =
+                    !disabled.getOrElse(rows[position]) { false }
+
+                override fun getView(
+                    position: Int,
+                    convertView: View?,
+                    parent: android.view.ViewGroup
+                ): View {
+                    val view = super.getView(position, convertView, parent)
+                    val original = rows[position]
+                    (view as? TextView)?.apply {
+                        textSize = 17f
+                        setPadding(dp(12), dp(14), dp(12), dp(14))
+                        setTextColor(
+                            when {
+                                disabled.getOrElse(original) { false } ->
+                                    Color.parseColor("#666666")
+                                original in selected ->
+                                    Color.parseColor("#FFB74D")
+                                else -> Color.WHITE
+                            }
+                        )
+                        setBackgroundColor(Color.parseColor("#141414"))
+                    }
+                    return view
+                }
+            }
+        }
+        fun render() {
+            listView.adapter = adapterFor(visible)
+            visible.forEachIndexed { position, original ->
+                listView.setItemChecked(position, original in selected)
+            }
+        }
+        if (labels.size > 8) {
+            val search = EditText(this).apply {
+                hint = "ابحث…"
+                setSingleLine(true)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#888888"))
+                setBackgroundColor(Color.parseColor("#1E1E1E"))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            search.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    t: CharSequence?, a: Int, b: Int, c: Int
+                ) {}
+                override fun onTextChanged(
+                    t: CharSequence?, a: Int, b: Int, c: Int
+                ) {
+                    val q = t?.toString()?.trim()?.lowercase() ?: ""
+                    visible = labels.indices.filter {
+                        q.isEmpty() || labels[it].lowercase().contains(q)
+                    }
+                    render()
+                }
+                override fun afterTextChanged(t: Editable?) {}
+            })
+            container.addView(search)
+        }
+        container.addView(
+            listView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(420)
+            )
+        )
+        render()
+        val firstChecked = visible.indexOfFirst { it in selected }
+        if (firstChecked > 0) listView.setSelection(firstChecked)
+        lateinit var dialog: AlertDialog
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val original = visible[position]
+            if (disabled.getOrElse(original) { false }) {
+                render()
+                return@setOnItemClickListener
+            }
+            if (multiple) {
+                if (original in selected) selected.remove(original)
+                else selected.add(original)
+                render()
+            } else {
+                finishChoose(listOf(original))
+                dialog.dismiss()
+            }
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(container)
+            .setNegativeButton("إلغاء") { dlg, _ ->
+                finishCancel()
+                dlg.dismiss()
+            }
+            .setOnCancelListener { finishCancel() }
+        if (multiple) {
+            builder.setPositiveButton("تم") { dlg, _ ->
+                finishChoose(selected.sorted())
+                dlg.dismiss()
+            }
+        }
+        dialog = builder.create()
+        dialog.window?.setBackgroundDrawable(
+            ColorDrawable(Color.parseColor("#141414"))
+        )
+        dialog.show()
+        return dialog
+    }
+
     private fun showJsSelectDialog(json: JSONObject, port: WebExtension.Port) {
         // Duplicate delivery guard: the same tap must never open two
         // dialogs (both delegate registrations may report one port).
@@ -710,35 +872,44 @@ class MainActivity : Activity() {
         }
         val title = json.optString("label").takeIf { it.isNotBlank() }
             ?: "اختر من القائمة"
+        val multiple = json.optBoolean("multiple", false)
+        val disabled = (0 until options.length()).map {
+            options.optJSONObject(it)?.optBoolean("disabled") == true
+        }
+        val checkedSet = if (multiple) {
+            (0 until options.length()).filter {
+                options.optJSONObject(it)?.optBoolean("selected") == true
+            }.toSet()
+        } else if (checked >= 0) setOf(checked) else emptySet()
         jsSelectDialogOpen = true
         pendingSelectPort = port
         pendingSelectId = id
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setSingleChoiceItems(labels, checked) { dlg, which ->
+        fun clearPending() {
+            jsSelectDialogOpen = false
+            pendingSelectPort = null
+            pendingSelectId = -1
+            jsSelectDialog = null
+        }
+        jsSelectDialog = showChoiceDialog(
+            title = title,
+            labels = labels.toList(),
+            disabled = disabled,
+            checked = checkedSet,
+            multiple = multiple,
+            onChoose = { indices ->
                 val reply = JSONObject()
                 reply.put("type", "select-choice")
                 reply.put("id", id)
-                reply.put("index", which)
+                if (multiple) {
+                    reply.put("indices", JSONArray(indices))
+                } else {
+                    reply.put("index", indices.firstOrNull() ?: -1)
+                }
                 port.postMessage(reply)
-                jsSelectDialogOpen = false
-                pendingSelectPort = null
-                pendingSelectId = -1
-                dlg.dismiss()
-            }
-            .setNegativeButton("إلغاء") { dlg, _ ->
-                jsSelectDialogOpen = false
-                pendingSelectPort = null
-                pendingSelectId = -1
-                dlg.dismiss()
-            }
-            .setOnCancelListener {
-                jsSelectDialogOpen = false
-                pendingSelectPort = null
-                pendingSelectId = -1
-            }
-            .show()
-        jsSelectDialog = dialog
+                clearPending()
+            },
+            onCancel = { clearPending() }
+        )
     }
 
     // v0.4.6: the whole screen belongs to the app — status bar
@@ -1038,6 +1209,30 @@ class MainActivity : Activity() {
         // never loaded on Aqil's phone; a new id forces a fresh
         // install. The stale extension stays installed but cannot
         // double-attach selects (the DOM attach flag is shared).
+        // v0.5.7: uninstall stale bundled copies from older ids.
+        // They stay installed across updates, race the current
+        // select script for the shared DOM attach flag, and a
+        // stale winner posts taps to a dead port after
+        // preventDefault — Aqil's provider select showed no
+        // options at all. Current ids (bridge3/zoom3) are kept.
+        val staleExtensionIds = setOf(
+            "select-bridge@lotus-shell",
+            "lotus-shell-bridge@lotus-shell",
+            "lotus-shell-bridge2@lotus-shell",
+            "lotus-shell-zoom@lotus-shell",
+            "lotus-shell-zoom2@lotus-shell"
+        )
+        runtime.webExtensionController.list().accept(
+            { extensions ->
+                extensions?.filter { it.id in staleExtensionIds }
+                    ?.forEach { stale ->
+                        runtime.webExtensionController
+                            .uninstall(stale)
+                            .accept({ }, { })
+                    }
+            },
+            { /* list unavailable: versioned attach flag still guards */ }
+        )
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/select-bridge/",
             "lotus-shell-bridge3@lotus-shell"
@@ -1399,39 +1594,64 @@ class MainActivity : Activity() {
                 // Some ST selects arrive with blank labels: the rows
                 // exist but carry no text. Fall back to numbered rows
                 // so selection still works, and mark the selected row.
-                val checked = choices.indexOfFirst { it.selected }
-                val labels = choices.mapIndexed { i, choice ->
+                // Optgroup children are flattened with their group
+                // label; multiple-choice prompts keep every checked
+                // row and confirm them all.
+                val flat = mutableListOf<ChoicePrompt.Choice>()
+                val labels = mutableListOf<String>()
+                fun addChoice(choice: ChoicePrompt.Choice, group: String?) {
+                    val children = choice.items
+                    if (!children.isNullOrEmpty()) {
+                        children.forEach {
+                            addChoice(it, choice.label ?: group)
+                        }
+                        return
+                    }
+                    val i = flat.size
+                    flat.add(choice)
                     val text = choice.label?.takeIf { it.isNotBlank() }
-                    if (text != null) text
-                    else if (i == checked) "خيار ${i + 1} (المحدد حالياً)"
-                    else "خيار ${i + 1}"
-                }.toTypedArray()
+                        ?: if (choice.selected) {
+                            "خيار ${i + 1} (المحدد حالياً)"
+                        } else {
+                            "خيار ${i + 1}"
+                        }
+                    labels.add(
+                        if (group.isNullOrBlank()) text
+                        else "$group — $text"
+                    )
+                }
+                choices.forEach { addChoice(it, null) }
+                val multiple =
+                    prompt.type == ChoicePrompt.Type.MULTIPLE
+                val checkedSet = flat.indices
+                    .filter { flat[it].selected }.toSet()
                 nativePromptResult = result
                 nativePrompt = prompt
-                val dialog = AlertDialog.Builder(this@MainActivity)
-                    .setTitle(prompt.title)
-                    .setSingleChoiceItems(labels, checked) { dlg, which ->
-                        result.complete(prompt.confirm(arrayOf(choices[which])))
-                        nativePromptResult = null
-                        nativePrompt = null
-                        nativeSelectDialog = null
-                        dlg.dismiss()
-                    }
-                    .setNegativeButton("إلغاء") { dlg, _ ->
+                fun clearNative() {
+                    nativePromptResult = null
+                    nativePrompt = null
+                    nativeSelectDialog = null
+                }
+                nativeSelectDialog = showChoiceDialog(
+                    title = prompt.title?.takeIf { it.isNotBlank() }
+                        ?: "اختر من القائمة",
+                    labels = labels,
+                    disabled = flat.map { it.disabled },
+                    checked = checkedSet,
+                    multiple = multiple,
+                    onChoose = { indices ->
+                        result.complete(
+                            prompt.confirm(
+                                indices.map { flat[it] }.toTypedArray()
+                            )
+                        )
+                        clearNative()
+                    },
+                    onCancel = {
                         result.complete(prompt.dismiss())
-                        nativePromptResult = null
-                        nativePrompt = null
-                        nativeSelectDialog = null
-                        dlg.dismiss()
+                        clearNative()
                     }
-                    .setOnCancelListener {
-                        result.complete(prompt.dismiss())
-                        nativePromptResult = null
-                        nativePrompt = null
-                        nativeSelectDialog = null
-                    }
-                    .show()
-                nativeSelectDialog = dialog
+                )
                 return result
             }
 

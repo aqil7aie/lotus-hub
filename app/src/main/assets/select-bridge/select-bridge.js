@@ -13,11 +13,21 @@
 // exactly as a native selection would: selectedIndex + input/change
 // events, so the page's own handlers run unchanged.
 //
-// Only single, enabled selects are intercepted; <select multiple> and
-// disabled selects are left to the native prompt path.
+// Single and multiple enabled selects are intercepted; disabled
+// selects are left alone.
+//
+// v0.5.7 (Aqil: provider select shows no options): older bundled
+// copies of this script (previous extension ids) stay installed
+// across updates and race this one. They set the SAME dataset
+// attach flag, so whichever attached first won — and a stale copy
+// posts the tap to its own dead extension port after
+// preventDefault, so no dialog and no native prompt: the select
+// looks dead. The flag is versioned now (lotusSelectAttachedV3),
+// so this copy always attaches its own live listener; the app
+// also uninstalls the stale extension ids on startup.
 (function () {
-    if (window.__lotusSelectBridge) return;
-    window.__lotusSelectBridge = true;
+    if (window.__lotusSelectBridgeV3) return;
+    window.__lotusSelectBridgeV3 = true;
 
     var port = null;
     try {
@@ -60,9 +70,9 @@
 
     function attach(select) {
         if (!select || select.tagName !== "SELECT") return;
-        if (select.multiple || select.disabled) return;
-        if (select.dataset.lotusSelectAttached) return;
-        select.dataset.lotusSelectAttached = "1";
+        if (select.disabled) return;
+        if (select.dataset.lotusSelectAttachedV3) return;
+        select.dataset.lotusSelectAttachedV3 = "1";
         var id = ++counter;
         select.dataset.lotusSelectId = String(id);
         selects.set(id, select);
@@ -75,6 +85,7 @@
                 id: id,
                 label: labelFor(select),
                 options: readOptions(select),
+                multiple: !!select.multiple,
                 selectedIndex: select.selectedIndex
             });
         }, true);
@@ -84,9 +95,17 @@
         if (!msg || msg.type !== "select-choice") return;
         var select = selects.get(msg.id);
         if (!select) return;
-        var idx = msg.index;
-        if (typeof idx !== "number" || idx < 0 || idx >= select.options.length) return;
-        select.selectedIndex = idx;
+        if (Array.isArray(msg.indices)) {
+            var wanted = {};
+            msg.indices.forEach(function (i) { wanted[i] = true; });
+            for (var j = 0; j < select.options.length; j++) {
+                select.options[j].selected = !!wanted[j];
+            }
+        } else {
+            var idx = msg.index;
+            if (typeof idx !== "number" || idx < 0 || idx >= select.options.length) return;
+            select.selectedIndex = idx;
+        }
         select.dispatchEvent(new Event("input", { bubbles: true }));
         select.dispatchEvent(new Event("change", { bubbles: true }));
     });
