@@ -325,14 +325,16 @@ import kotlin.math.abs
  * Also v0.5.7 (popups, Aqil's 2026-12-18 screenshot: Neconyan
  * Character Library said "Popup blocked"): the shell never
  * implemented NavigationDelegate.onNewSession, whose default
- * returns null, so window.open() returned null. Now tapped
- * popups open as a session stack inside the same GeckoView
- * (same delegates/extensions/auth/zoom, black cover on swap),
- * Back walks history then closes the popup to its opener,
- * window.close() does the same, and Gecko's blocked-popup
+ * returns null, so window.open() returned null. Now a tapped
+ * popup on ANY site opens as an overlay layer (second
+ * GeckoView + DONE bar) over the current page: the opener
+ * session stays alive underneath untouched, DONE or system
+ * Back closes the layer first and returns to the same page
+ * at the same state, window.close() does the same, nested
+ * popups stack in the layer, and Gecko's blocked-popup
  * prompt allows only same-origin/loopback/about:blank so
  * cross-origin auto popups stay blocked. Usage is one tap:
- * the library icon opens inside Lotus Hub.
+ * the library icon opens over the chat, DONE returns.
  * v0.5.4 (open URL + smaller zoom, Aqil's 2026-11-09
  * request): (1) the zoom button shrinks 48dp -> 36dp
  * (Aqil: the icon was a bit big); the +/- panel and the
@@ -393,6 +395,9 @@ class MainActivity : Activity() {
     // Library and friends). Back closes the top popup first,
     // then history, then the Hub — like a normal browser tab.
     private val popupStack = mutableListOf<GeckoSession>()
+    private lateinit var popupOverlay: LinearLayout
+    private lateinit var popupGeckoView: GeckoView
+    private lateinit var popupDone: Button
     private val canGoBackBySession =
         mutableMapOf<GeckoSession, Boolean>()
     private val urlBySession = mutableMapOf<GeckoSession, String>()
@@ -629,8 +634,16 @@ class MainActivity : Activity() {
                     v.x = (dragStartX + dx).coerceIn(
                         0f, (parent.width - size).toFloat().coerceAtLeast(0f)
                     )
+                    val minY = if (::popupOverlay.isInitialized &&
+                        popupOverlay.visibility == View.VISIBLE
+                    ) {
+                        dp(60).toFloat()
+                    } else {
+                        0f
+                    }
                     v.y = (dragStartY + dy).coerceIn(
-                        0f, (visibleH - size).toFloat().coerceAtLeast(0f)
+                        minY,
+                        (visibleH - size).toFloat().coerceAtLeast(minY)
                     )
                 }
                 true
@@ -829,6 +842,16 @@ class MainActivity : Activity() {
         rootView = findViewById(R.id.rootView)
         rootView.setBackgroundColor(Color.BLACK)
         geckoView = findViewById(R.id.geckoview)
+        popupOverlay = findViewById(R.id.popupOverlay)
+        popupGeckoView = findViewById(R.id.popupGeckoView)
+        popupDone = findViewById(R.id.popupDone)
+        popupGeckoView.setBackgroundColor(Color.BLACK)
+        // DONE closes the top popup layer, back to the opener
+        // page exactly as it was underneath (Aqil's model from
+        // Neconyan's own library window, general for any site).
+        popupDone.setOnClickListener {
+            popupStack.lastOrNull()?.let { closePopup(it) }
+        }
         hubView = findViewById(R.id.hubView)
         hubGridScroll = findViewById(R.id.hubGridScroll)
         hubGridList = findViewById(R.id.hubGridList)
@@ -1592,13 +1615,19 @@ class MainActivity : Activity() {
     private fun activeCanGoBack(): Boolean =
         canGoBackBySession[activeSession()] ?: false
 
-    // Show a session in the single GeckoView, black cover first
-    // so the swap can never flash white (v0.5.7 strip fix).
-    private fun showSession(target: GeckoSession) {
-        geckoView.coverUntilFirstPaint(Color.BLACK)
-        geckoView.setSession(target)
+    // Show a popup session in the OVERLAY GeckoView, black
+    // cover first so the swap can never flash white. The main
+    // GeckoView and its session are never touched: the opener
+    // page stays alive underneath at the same state/scroll.
+    private fun showPopupSession(target: GeckoSession) {
+        popupOverlay.visibility = View.VISIBLE
+        popupGeckoView.coverUntilFirstPaint(Color.BLACK)
+        popupGeckoView.setSession(target)
         target.compositorController.setClearColor(Color.BLACK)
+        popupGeckoView.requestFocus()
         sendZoomFactor()
+        // Zoom button must never cover DONE.
+        if (zoomFab.visibility == View.VISIBLE) placeZoomFab()
     }
 
     private fun createPopupSession(): GeckoSession {
@@ -1620,7 +1649,7 @@ class MainActivity : Activity() {
         inServerView = true
         hubView.visibility = View.GONE
         geckoView.visibility = View.VISIBLE
-        showSession(popup)
+        showPopupSession(popup)
         showZoomFab()
         return popup
     }
@@ -1629,7 +1658,17 @@ class MainActivity : Activity() {
         if (!popupStack.remove(popup)) return
         canGoBackBySession.remove(popup)
         urlBySession.remove(popup)
-        showSession(activeSession())
+        val next = popupStack.lastOrNull()
+        if (next != null) {
+            // Nested popup: reveal the one below it.
+            showPopupSession(next)
+        } else {
+            // Last popup: drop the layer; the opener page is
+            // already there underneath, exactly as left.
+            popupOverlay.visibility = View.GONE
+            popupGeckoView.releaseSession()
+            geckoView.requestFocus()
+        }
         popup.close()
     }
 
@@ -1641,7 +1680,8 @@ class MainActivity : Activity() {
             canGoBackBySession.remove(it)
             urlBySession.remove(it)
         }
-        showSession(session)
+        popupOverlay.visibility = View.GONE
+        popupGeckoView.releaseSession()
         closing.forEach { it.close() }
     }
 
@@ -2217,13 +2257,24 @@ class MainActivity : Activity() {
         // v0.5.6: visible height excludes the keyboard, so the
         // button is never buried under it.
         val visibleH = (ph - imeBottomPx).coerceAtLeast(size)
+        // With a popup open, DONE owns the top 52dp; the zoom
+        // button stays below it, never covering it.
+        val minY = if (::popupOverlay.isInitialized &&
+            popupOverlay.visibility == View.VISIBLE
+        ) {
+            dp(60).toFloat()
+        } else {
+            0f
+        }
         if (fx >= 0f && fy >= 0f) {
             zoomFab.x = (fx * pw).coerceIn(0f, (pw - size).toFloat().coerceAtLeast(0f))
-            zoomFab.y = (fy * ph).coerceIn(0f, (visibleH - size).toFloat().coerceAtLeast(0f))
+            zoomFab.y = (fy * ph).coerceIn(
+                minY, (visibleH - size).toFloat().coerceAtLeast(minY)
+            )
         } else {
             zoomFab.x = (pw - size - dp(16)).toFloat()
-            zoomFab.y = (ph * 0.42f).coerceAtMost(
-                (visibleH - size).toFloat().coerceAtLeast(0f)
+            zoomFab.y = (ph * 0.42f).coerceIn(
+                minY, (visibleH - size).toFloat().coerceAtLeast(minY)
             )
         }
     }
@@ -2330,17 +2381,18 @@ class MainActivity : Activity() {
         result.complete(prompt.dismiss())
     }
 
-    // Back order, normal-browser style: history inside the
-    // active window, then close the popup back to its opener,
+    // Back order (Aqil's DONE model): an open popup layer
+    // closes FIRST, before any history move in the opener;
+    // only with no popup does Back walk the main page history,
     // then (caller) the Hub. True when back was consumed here.
     private fun goBackOrClosePopup(): Boolean {
-        val active = activeSession()
-        if (activeCanGoBack()) {
-            active.goBack()
+        val top = popupStack.lastOrNull()
+        if (top != null) {
+            closePopup(top)
             return true
         }
-        if (active in popupStack) {
-            closePopup(active)
+        if (activeCanGoBack()) {
+            session.goBack()
             return true
         }
         return false
