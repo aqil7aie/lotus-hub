@@ -12,6 +12,7 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
 import android.view.View
 import android.view.ViewConfiguration
@@ -505,6 +506,14 @@ class MainActivity : Activity() {
     // v0.5.6: current keyboard height, for keeping the floating
     // button/panel above the keyboard like a browser toolbar.
     private var imeBottomPx = 0
+    // v0.5.9: keyboard animation state. imeBottomPx is the
+    // height currently APPLIED to the layout (it moves frame
+    // by frame with the keyboard); imeTargetPx is where the
+    // keyboard will settle, from the final insets dispatch.
+    private var imeTargetPx = 0
+    private var imeAnimating = false
+    private var imeAnimationUpperPx = 0
+    private var safeTopPx = 0
     // v0.5.6 auth: the server whose card was opened, so its saved
     // pair can answer that origin's auth prompt — and only that
     // origin, only once per open (a wrong password must surface
@@ -956,6 +965,64 @@ class MainActivity : Activity() {
         )
     }
 
+    // v0.5.9: apply one keyboard-geometry frame. Called with
+    // the IME height for THIS frame — during the keyboard
+    // animation that is the animated height from
+    // WindowInsetsAnimation.onProgress, so the GeckoView
+    // bottom edge rides exactly on the keyboard's top edge
+    // while it slides. v0.5.8 applied only the final height
+    // from onApplyWindowInsets: opening shrank the page in
+    // one step before the keyboard arrived (grey unpainted
+    // band across the message while Gecko repainted the
+    // resized surface), and closing kept the full shrink
+    // until the keyboard was gone (black void under the
+    // composer, then a snap back to full-bleed). topPad is
+    // the status-bar offset, interpolated with the same
+    // fraction so the page top glides instead of jumping.
+    private fun applyKeyboardGeometry(imeBottom: Int, topPad: Int) {
+        imeBottomPx = imeBottom
+        val geckoParams = geckoView.layoutParams
+            as android.view.ViewGroup.MarginLayoutParams
+        if (geckoParams.bottomMargin != imeBottom ||
+            geckoParams.topMargin != topPad
+        ) {
+            geckoParams.bottomMargin = imeBottom
+            geckoParams.topMargin = topPad
+            geckoView.layoutParams = geckoParams
+        }
+        // Hub/Add Server: same top/bottom geometry, so its
+        // fields stay reachable and its top is never under
+        // the black status bar or a white strip.
+        if (hubView.paddingBottom != imeBottom ||
+            hubView.paddingTop != safeTopPx
+        ) {
+            hubView.setPadding(
+                hubView.paddingLeft,
+                safeTopPx,
+                hubView.paddingRight,
+                imeBottom
+            )
+        }
+        // Popup: DONE below the status bar, popup page above
+        // the keyboard (search/import fields in the library
+        // stay visible and tappable).
+        if (popupOverlay.paddingTop != topPad ||
+            popupOverlay.paddingBottom != imeBottom
+        ) {
+            popupOverlay.setPadding(0, topPad, 0, imeBottom)
+        }
+        if (urlBar.translationY != topPad.toFloat()) {
+            urlBar.translationY = topPad.toFloat()
+        }
+        if (zoomFab.visibility == View.VISIBLE) {
+            placeZoomFab()
+            // Panel reposition is layout work; during the
+            // keyboard animation the fab alone rides along
+            // and the panel settles on the final frame.
+            if (zoomPanelShown && !imeAnimating) showZoomPanel()
+        }
+    }
+
     // v0.4.6: the whole screen belongs to the app — status bar
     // (network, battery, clock) and navigation bar stay hidden so ST
     // gets every pixel. Sticky immersive: a swipe shows the bars
@@ -1245,75 +1312,144 @@ class MainActivity : Activity() {
         // white band. Black is the only acceptable fallback.
         geckoView.setBackgroundColor(android.graphics.Color.BLACK)
 
-        // v0.5.8 keyboard geometry, one owner only: this
-        // listener. The manual shrink is the mechanism Aqil
-        // proved in v0.5.6 (composer rises), while v0.5.7's
-        // trust in interactive-widget left the composer behind
-        // the keyboard because the popup GeckoView replaces
-        // Gecko's decor-root insets listener. So the views are
-        // shrunk here AND the IME inset is removed before the
-        // insets continue to Gecko: forwarding it as well made
-        // Gecko shrink/pan a second time, cutting the page top
-        // under a white strip. Status-bar/cutout insets still
-        // pass through. While the keyboard is open the real
-        // status bar is shown black (see enableImmersive) to
-        // cover the IME window's own light top strip, and the
-        // page is offset below it so nothing is cropped; when
-        // it closes both return to full-bleed immersive.
+        // v0.5.9 keyboard geometry, one owner only, animated
+        // WITH the keyboard. The manual shrink is the
+        // mechanism Aqil proved in v0.5.6 (composer rises),
+        // while v0.5.7's trust in interactive-widget left the
+        // composer behind the keyboard because the popup
+        // GeckoView replaces Gecko's decor-root insets
+        // listener. So the views are shrunk here AND the IME
+        // inset is removed before the insets continue to
+        // Gecko: forwarding it as well made Gecko shrink/pan
+        // a second time, cutting the page top under a white
+        // strip. Status-bar/cutout insets still pass through.
+        // While the keyboard is open the real status bar is
+        // shown black (see enableImmersive) to cover the IME
+        // window's own light top strip, and the page is
+        // offset below it so nothing is cropped; when it
+        // closes both return to full-bleed immersive.
+        //
+        // v0.5.8 applied the FINAL keyboard height from
+        // onApplyWindowInsets in one step while the keyboard
+        // itself slides: opening shrank the page before the
+        // keyboard arrived (grey unpainted band across the
+        // message during Gecko's resize repaint), closing
+        // kept the full shrink until the keyboard was gone
+        // (black void under the composer, then a snap).
+        // Aqil's v0.5.8 video showed exactly that. Now the
+        // geometry follows WindowInsetsAnimation.onProgress
+        // frame by frame — same speed as the keyboard, no
+        // added delay, the composer rides the keyboard's top
+        // edge like a normal browser. The final insets
+        // dispatch only records the target while an animation
+        // runs; it must not snap the layout ahead of the
+        // keyboard. Non-animated changes (keyboard height
+        // change while open) still apply immediately.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            rootView.setWindowInsetsAnimationCallback(
+                object : WindowInsetsAnimation.Callback(
+                    DISPATCH_MODE_CONTINUE_ON_SUBTREE
+                ) {
+                    override fun onPrepare(
+                        animation: WindowInsetsAnimation
+                    ) {
+                        if (animation.typeMask and
+                            WindowInsets.Type.ime() != 0
+                        ) {
+                            imeAnimating = true
+                        }
+                    }
+
+                    override fun onStart(
+                        animation: WindowInsetsAnimation,
+                        bounds: WindowInsetsAnimation.Bounds
+                    ): WindowInsetsAnimation.Bounds {
+                        if (animation.typeMask and
+                            WindowInsets.Type.ime() != 0
+                        ) {
+                            imeAnimationUpperPx =
+                                bounds.upperBound.bottom
+                            // Opening: show the black status
+                            // bar before the keyboard moves,
+                            // so its light top strip never
+                            // shows. Closing: it stays until
+                            // onEnd, covering the strip while
+                            // the page glides back up.
+                            if (imeBottomPx < imeAnimationUpperPx) {
+                                window.insetsController?.show(
+                                    WindowInsets.Type.statusBars()
+                                )
+                            }
+                        }
+                        return bounds
+                    }
+
+                    override fun onProgress(
+                        insets: WindowInsets,
+                        runningAnimations:
+                            MutableList<WindowInsetsAnimation>
+                    ): WindowInsets {
+                        val imeBottom = insets.getInsets(
+                            WindowInsets.Type.ime()
+                        ).bottom
+                        // Status-bar offset glides with the
+                        // same fraction as the keyboard, both
+                        // directions: ime/upper is 0 closed
+                        // and 1 fully open.
+                        val fraction = if (imeAnimationUpperPx > 0) {
+                            (imeBottom.toFloat() /
+                                imeAnimationUpperPx)
+                                .coerceIn(0f, 1f)
+                        } else if (imeBottom > 0) 1f else 0f
+                        applyKeyboardGeometry(
+                            imeBottom,
+                            (safeTopPx * fraction).toInt()
+                        )
+                        return insets
+                    }
+
+                    override fun onEnd(
+                        animation: WindowInsetsAnimation
+                    ) {
+                        if (animation.typeMask and
+                            WindowInsets.Type.ime() != 0
+                        ) {
+                            imeAnimating = false
+                            // Settle exactly on the target;
+                            // the final insets dispatch after
+                            // this applies the same values.
+                            applyKeyboardGeometry(
+                                imeTargetPx,
+                                if (imeTargetPx > 0) safeTopPx else 0
+                            )
+                            enableImmersive()
+                        }
+                    }
+                }
+            )
             rootView.setOnApplyWindowInsetsListener { _, insets ->
                 val imeBottom = insets.getInsets(
                     WindowInsets.Type.ime()
                 ).bottom
-                val imeWasOpen = imeBottomPx > 0
-                imeBottomPx = imeBottom
-                if ((imeBottom > 0) != imeWasOpen) {
-                    enableImmersive()
-                }
+                imeTargetPx = imeBottom
                 // Ignoring visibility: the status bar may still
                 // be hidden in this dispatch, but its height is
                 // needed now to place the page below it.
-                val safeTop = insets.getInsetsIgnoringVisibility(
+                safeTopPx = insets.getInsetsIgnoringVisibility(
                     WindowInsets.Type.statusBars() or
                         WindowInsets.Type.displayCutout()
                 ).top
-                val topPad = if (imeBottom > 0) safeTop else 0
-                val geckoParams = geckoView.layoutParams
-                    as android.view.ViewGroup.MarginLayoutParams
-                if (geckoParams.bottomMargin != imeBottom ||
-                    geckoParams.topMargin != topPad
-                ) {
-                    geckoParams.bottomMargin = imeBottom
-                    geckoParams.topMargin = topPad
-                    geckoView.layoutParams = geckoParams
-                }
-                // Hub/Add Server: same top/bottom geometry, so
-                // its fields stay reachable and its top is never
-                // under the black status bar or a white strip.
-                if (hubView.paddingBottom != imeBottom ||
-                    hubView.paddingTop != safeTop
-                ) {
-                    hubView.setPadding(
-                        hubView.paddingLeft,
-                        safeTop,
-                        hubView.paddingRight,
-                        imeBottom
+                if (!imeAnimating) {
+                    // No animation running: apply at once
+                    // (first layout, height change while open).
+                    val imeWasOpen = imeBottomPx > 0
+                    applyKeyboardGeometry(
+                        imeBottom,
+                        if (imeBottom > 0) safeTopPx else 0
                     )
-                }
-                // Popup: DONE below the status bar, popup page
-                // above the keyboard (search/import fields in
-                // the library stay visible and tappable).
-                if (popupOverlay.paddingTop != topPad ||
-                    popupOverlay.paddingBottom != imeBottom
-                ) {
-                    popupOverlay.setPadding(0, topPad, 0, imeBottom)
-                }
-                if (urlBar.translationY != topPad.toFloat()) {
-                    urlBar.translationY = topPad.toFloat()
-                }
-                if (zoomFab.visibility == View.VISIBLE) {
-                    placeZoomFab()
-                    if (zoomPanelShown) showZoomPanel()
+                    if ((imeBottom > 0) != imeWasOpen) {
+                        enableImmersive()
+                    }
                 }
                 // Consume ONLY the IME inset: the manual shrink
                 // above already resized the layout viewport.
