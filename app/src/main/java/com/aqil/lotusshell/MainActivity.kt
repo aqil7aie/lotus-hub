@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -46,6 +47,7 @@ import org.mozilla.geckoview.WebRequestError
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import java.io.File
 
 /**
  * Lotus Shell v0 skeleton: a GeckoView shell that loads one self-hosted
@@ -339,6 +341,48 @@ import kotlin.math.abs
  * prompt allows only same-origin/loopback/about:blank so
  * cross-origin auto popups stay blocked. Usage is one tap:
  * the library icon opens over the chat, DONE returns.
+ * v0.5.8 (Aqil's v0.5.7 verdict: popup DONE + provider selects
+ * fixed; white keyboard strip, preset import, and Character
+ * Library icons still broken). (1) WHITE STRIP — the remaining
+ * layer was not ours: with the status bar hidden immersive, the
+ * IME window (above the app, below the system status bar) paints
+ * its OWN light status-bar strip across the top while the
+ * keyboard is open; no app background/bar color can cover a
+ * window above the app. So while the IME is visible the real
+ * status bar is shown (black, light icons) — it sits above the
+ * IME window and covers that strip — and hidden again the
+ * moment the keyboard closes, restoring full-bleed. (2) IMPORT
+ * — GeckoView 158 FilePrompt.confirm only resolves file://,
+ * external-storage document URIs, or a _data column; a normal
+ * Android 13 picker content:// URI resolves to null and the
+ * page receives no file (preset import dead). Picked files are
+ * now copied into the app cache under their real display name
+ * and confirmed as file:// URIs (the Fenix approach), via
+ * ACTION_OPEN_DOCUMENT; a mixed accept list (".json, image/png,
+ * .charx") no longer drops the extension tokens and filters to
+ * PNG only — any extension token means wildcard and the page
+ * validates. (3) ICONS — Character Library asks the server root
+ * for /css/fontawesome.min.css (SillyTavern layout); Neconyan
+ * removed Font Awesome and serves its fa-* mask icons from
+ * the neconyan-icons sheets, loaded only by its main page, so the
+ * library page's fa-solid icons 404'd into empty squares. A
+ * content script now detects fa-* icons with no Font Awesome
+ * behind them and loads the same-origin neconyan-icons sheets
+ * when the server offers them. Bridge extension id bumped
+ * (bridge4) so the new script actually lands. (4) COMPOSER —
+ * v0.5.7 removed the manual GeckoView shrink and trusted
+ * interactive-widget, but the popup GeckoView (added in
+ * v0.5.7) attaches last and steals the decor-root insets
+ * listener, so the main session never learns the keyboard
+ * height and the composer stayed behind the keyboard (Aqil:
+ * "the chat box does not rise"). The proven v0.5.6 manual
+ * shrink is back: GeckoView bottom margin = IME height,
+ * page offset below the black status bar, popup padded the
+ * same way, and ONLY the IME inset is consumed so Gecko
+ * cannot shrink/pan a second time. (5) SENT TEXT — the
+ * Arabic IME composition is finished before a tap/Enter
+ * reaches the page, so Neconyan clearing its textarea after
+ * Send cannot be undone by a stale recommit.
  * v0.5.4 (open URL + smaller zoom, Aqil's 2026-11-09
  * request): (1) the zoom button shrinks 48dp -> 36dp
  * (Aqil: the icon was a bit big); the +/- panel and the
@@ -391,7 +435,7 @@ import kotlin.math.abs
  */
 class MainActivity : Activity() {
     private lateinit var rootView: View
-    private lateinit var geckoView: GeckoView
+    private lateinit var geckoView: LotusGeckoView
     private lateinit var session: GeckoSession
     private lateinit var runtime: GeckoRuntime
     // v0.5.7 popups: window.open / target=_blank sessions stack
@@ -400,7 +444,7 @@ class MainActivity : Activity() {
     // then history, then the Hub — like a normal browser tab.
     private val popupStack = mutableListOf<GeckoSession>()
     private lateinit var popupOverlay: LinearLayout
-    private lateinit var popupGeckoView: GeckoView
+    private lateinit var popupGeckoView: LotusGeckoView
     private lateinit var popupDone: Button
     private val canGoBackBySession =
         mutableMapOf<GeckoSession, Boolean>()
@@ -962,11 +1006,32 @@ class MainActivity : Activity() {
             val controller = window.insetsController
             // Light icons on the black bars, never dark-on-light.
             controller?.setSystemBarsAppearance(
-                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             )
-            controller?.hide(WindowInsets.Type.systemBars())
+            if (imeBottomPx > 0) {
+                // v0.5.8: keyboard open — the status bar STAYS
+                // visible (black). The white strip Aqil still saw
+                // in v0.5.7 is painted by the IME window itself:
+                // while open, the keyboard window spans the full
+                // screen above the app, and with the system status
+                // bar hidden immersive, the keyboard's own light
+                // status-bar background shows across the top —
+                // exactly one status-bar tall, no icons, and no
+                // app layer (window background, bar colors, Gecko
+                // clear color) can cover a window above the app.
+                // The real status bar is the one layer above the
+                // IME window, so showing it (black, light icons)
+                // covers the keyboard's strip. Navigation stays
+                // hidden. The insets listener hides the status
+                // bar again as soon as the keyboard closes.
+                controller?.show(WindowInsets.Type.statusBars())
+                controller?.hide(WindowInsets.Type.navigationBars())
+            } else {
+                controller?.hide(WindowInsets.Type.systemBars())
+            }
             controller?.systemBarsBehavior =
                 WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         } else {
@@ -977,6 +1042,48 @@ class MainActivity : Activity() {
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
                 )
         }
+    }
+
+    // Finish any Arabic IME composition before a tap reaches
+    // the page. Tapping Send must finalize the composing text
+    // first; otherwise Neconyan clears its textarea after
+    // sending and the keyboard recommits the stale composition,
+    // resurrecting the sent words in the composer.
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+            imeBottomPx > 0
+        ) {
+            if (::popupGeckoView.isInitialized &&
+                popupOverlay.visibility == View.VISIBLE
+            ) {
+                popupGeckoView.finishImeComposition()
+            } else if (::geckoView.isInitialized &&
+                geckoView.visibility == View.VISIBLE
+            ) {
+                geckoView.finishImeComposition()
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    // Same guard for Enter-to-send from a hardware/IME key.
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            (event.keyCode == KeyEvent.KEYCODE_ENTER ||
+                event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+            imeBottomPx > 0
+        ) {
+            if (::popupGeckoView.isInitialized &&
+                popupOverlay.visibility == View.VISIBLE
+            ) {
+                popupGeckoView.finishImeComposition()
+            } else if (::geckoView.isInitialized &&
+                geckoView.visibility == View.VISIBLE
+            ) {
+                geckoView.finishImeComposition()
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1039,6 +1146,7 @@ class MainActivity : Activity() {
         popupOverlay = findViewById(R.id.popupOverlay)
         popupGeckoView = findViewById(R.id.popupGeckoView)
         popupDone = findViewById(R.id.popupDone)
+        popupGeckoView.coverUntilFirstPaint(Color.BLACK)
         popupGeckoView.setBackgroundColor(Color.BLACK)
         // DONE closes the top popup layer, back to the opener
         // page exactly as it was underneath (Aqil's model from
@@ -1137,48 +1245,51 @@ class MainActivity : Activity() {
         // white band. Black is the only acceptable fallback.
         geckoView.setBackgroundColor(android.graphics.Color.BLACK)
 
-        // v0.5.7 keyboard, the Fenix way: Gecko handles it.
-        // 0.5.6 shrank the GeckoView by hand (bottomMargin) and
-        // CONSUMED the IME/system-bar/cutout insets so Gecko
-        // would not "also" react — but GeckoView registers its
-        // own insets listener on the decor root and receives the
-        // insets only AFTER child dispatch, so consumption told
-        // Gecko the keyboard height was 0. It then could not
-        // apply interactive-widget=resizes-content and fell back
-        // to panning the visual viewport: page top cut, white
-        // surface strip over it (Aqil's 2026-12-18 screenshot).
-        // Now: insets are forwarded UNCONSUMED, the view is NOT
-        // shrunk by hand, and adjustResize (mandatory for
-        // interactive-widget, per Mozilla) + Gecko's own IME
-        // handling shrink the LAYOUT viewport, so the fixed
-        // composer sits on the keyboard and the top stays put.
-        // This listener only observes: Hub form padding, zoom
-        // button placement, and re-hiding system bars the
-        // keyboard resurrects. Pre-30 phones keep adjustResize.
+        // v0.5.8 keyboard geometry, one owner only: this
+        // listener. The manual shrink is the mechanism Aqil
+        // proved in v0.5.6 (composer rises), while v0.5.7's
+        // trust in interactive-widget left the composer behind
+        // the keyboard because the popup GeckoView replaces
+        // Gecko's decor-root insets listener. So the views are
+        // shrunk here AND the IME inset is removed before the
+        // insets continue to Gecko: forwarding it as well made
+        // Gecko shrink/pan a second time, cutting the page top
+        // under a white strip. Status-bar/cutout insets still
+        // pass through. While the keyboard is open the real
+        // status bar is shown black (see enableImmersive) to
+        // cover the IME window's own light top strip, and the
+        // page is offset below it so nothing is cropped; when
+        // it closes both return to full-bleed immersive.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             rootView.setOnApplyWindowInsetsListener { _, insets ->
                 val imeBottom = insets.getInsets(
                     WindowInsets.Type.ime()
                 ).bottom
+                val imeWasOpen = imeBottomPx > 0
                 imeBottomPx = imeBottom
-                // The keyboard can resurrect the status bar over
-                // the page (the white strip was one status-bar
-                // tall). Bars are black now, and immersive is
-                // re-applied so they do not stay over the page.
-                // Hiding systemBars never hides the IME itself.
-                if (imeBottom > 0 &&
-                    insets.isVisible(WindowInsets.Type.statusBars())
-                ) {
+                if ((imeBottom > 0) != imeWasOpen) {
                     enableImmersive()
                 }
-                // Full-bleed page, safe Hub: the Hub keeps a
-                // manual top pad for the cutout/status area and
-                // bottom pad for the keyboard so its fields stay
-                // reachable; the page itself is Gecko's business.
-                val safeTop = insets.getInsets(
+                // Ignoring visibility: the status bar may still
+                // be hidden in this dispatch, but its height is
+                // needed now to place the page below it.
+                val safeTop = insets.getInsetsIgnoringVisibility(
                     WindowInsets.Type.statusBars() or
                         WindowInsets.Type.displayCutout()
                 ).top
+                val topPad = if (imeBottom > 0) safeTop else 0
+                val geckoParams = geckoView.layoutParams
+                    as android.view.ViewGroup.MarginLayoutParams
+                if (geckoParams.bottomMargin != imeBottom ||
+                    geckoParams.topMargin != topPad
+                ) {
+                    geckoParams.bottomMargin = imeBottom
+                    geckoParams.topMargin = topPad
+                    geckoView.layoutParams = geckoParams
+                }
+                // Hub/Add Server: same top/bottom geometry, so
+                // its fields stay reachable and its top is never
+                // under the black status bar or a white strip.
                 if (hubView.paddingBottom != imeBottom ||
                     hubView.paddingTop != safeTop
                 ) {
@@ -1189,15 +1300,29 @@ class MainActivity : Activity() {
                         imeBottom
                     )
                 }
+                // Popup: DONE below the status bar, popup page
+                // above the keyboard (search/import fields in
+                // the library stay visible and tappable).
+                if (popupOverlay.paddingTop != topPad ||
+                    popupOverlay.paddingBottom != imeBottom
+                ) {
+                    popupOverlay.setPadding(0, topPad, 0, imeBottom)
+                }
+                if (urlBar.translationY != topPad.toFloat()) {
+                    urlBar.translationY = topPad.toFloat()
+                }
                 if (zoomFab.visibility == View.VISIBLE) {
                     placeZoomFab()
                     if (zoomPanelShown) showZoomPanel()
                 }
-                // Forward EVERYTHING unconsumed: Gecko's own
-                // decor-root listener runs after this dispatch
-                // and must see the real IME height, system bars
-                // and cutout to size its viewports correctly.
-                insets
+                // Consume ONLY the IME inset: the manual shrink
+                // above already resized the layout viewport.
+                WindowInsets.Builder(insets)
+                    .setInsets(
+                        WindowInsets.Type.ime(),
+                        android.graphics.Insets.NONE
+                    )
+                    .build()
             }
         }
 
@@ -1214,11 +1339,12 @@ class MainActivity : Activity() {
         // select script for the shared DOM attach flag, and a
         // stale winner posts taps to a dead port after
         // preventDefault — Aqil's provider select showed no
-        // options at all. Current ids (bridge3/zoom3) are kept.
+        // options at all. Current ids (bridge4/zoom3) are kept.
         val staleExtensionIds = setOf(
             "select-bridge@lotus-shell",
             "lotus-shell-bridge@lotus-shell",
             "lotus-shell-bridge2@lotus-shell",
+            "lotus-shell-bridge3@lotus-shell",
             "lotus-shell-zoom@lotus-shell",
             "lotus-shell-zoom2@lotus-shell"
         )
@@ -1235,7 +1361,7 @@ class MainActivity : Activity() {
         )
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/select-bridge/",
-            "lotus-shell-bridge3@lotus-shell"
+            "lotus-shell-bridge4@lotus-shell"
         ).accept(
             { extension ->
                 extension?.let { ext ->
@@ -1766,36 +1892,70 @@ class MainActivity : Activity() {
                 session: GeckoSession,
                 prompt: PromptDelegate.FilePrompt
             ): GeckoResult<PromptResponse>? {
+                // A second prompt must not orphan the first.
+                filePromptResult?.complete(filePrompt?.dismiss())
                 val result = GeckoResult<PromptResponse>()
                 filePromptResult = result
                 filePrompt = prompt
                 val mimeTypes = prompt.mimeTypes
-                    ?.mapNotNull { it.takeIf { s -> s.isNotBlank() } }
+                    ?.mapNotNull { it.trim().takeIf { t -> t.isNotBlank() } }
                     .orEmpty()
                 val realTypes = mimeTypes.filter { "/" in it }
-                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    if (realTypes.isNotEmpty()) {
-                        type = realTypes.first()
-                        if (realTypes.size > 1) {
-                            putExtra(
-                                Intent.EXTRA_MIME_TYPES,
-                                realTypes.toTypedArray()
-                            )
+                // v0.5.8: a MIXED accept list (Neconyan character
+                // import: ".json, image/png, .yaml, .charx, ...")
+                // used to drop every extension token and filter
+                // the picker to image/png only — JSON/YAML/charx
+                // characters were unpickable. Android cannot
+                // filter by extension, so any extension token
+                // means "*/*" and the page validates the choice,
+                // exactly like a desktop browser. Pure MIME lists
+                // keep their filter.
+                val hasExtensionToken = mimeTypes.any { "/" !in it }
+                val folder = prompt.type ==
+                    PromptDelegate.FilePrompt.Type.FOLDER
+                val intent = Intent(
+                    if (folder) Intent.ACTION_OPEN_DOCUMENT_TREE
+                    else Intent.ACTION_OPEN_DOCUMENT
+                ).apply {
+                    if (!folder) {
+                        if (realTypes.isNotEmpty() && !hasExtensionToken) {
+                            if (realTypes.size > 1) {
+                                // Android requires "*/*" as the
+                                // type when EXTRA_MIME_TYPES is set.
+                                type = "*/*"
+                                putExtra(
+                                    Intent.EXTRA_MIME_TYPES,
+                                    realTypes.toTypedArray()
+                                )
+                            } else {
+                                type = realTypes.first()
+                            }
+                        } else {
+                            type = "*/*"
                         }
-                    } else {
-                        type = "*/*"
+                        putExtra(
+                            Intent.EXTRA_ALLOW_MULTIPLE,
+                            prompt.type ==
+                                PromptDelegate.FilePrompt.Type.MULTIPLE
+                        )
+                        addCategory(Intent.CATEGORY_OPENABLE)
                     }
-                    putExtra(
-                        Intent.EXTRA_ALLOW_MULTIPLE,
-                        prompt.type == PromptDelegate.FilePrompt.Type.MULTIPLE
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
                     )
-                    addCategory(Intent.CATEGORY_OPENABLE)
                 }
-                @Suppress("DEPRECATION")
-                startActivityForResult(
-                    Intent.createChooser(intent, "Choose file"),
-                    REQ_FILE
-                )
+                try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(
+                        Intent.createChooser(intent, "Choose file"),
+                        REQ_FILE
+                    )
+                } catch (e: android.content.ActivityNotFoundException) {
+                    filePromptResult = null
+                    filePrompt = null
+                    result.complete(prompt.dismiss())
+                }
                 return result
             }
         }
@@ -2597,6 +2757,67 @@ class MainActivity : Activity() {
         zoomPorts.toList().forEach { it.postMessage(msg) }
     }
 
+    // Copy one picked content:// file into cacheDir/imports,
+    // keeping its display name (sanitized of path separators
+    // only). Returns null when the provider will not open it.
+    private fun copyPickedFile(uri: Uri): File? {
+        if (uri.scheme == "file") {
+            return uri.path?.let { File(it) }?.takeIf { it.isFile }
+        }
+        var name: String? = null
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME
+                    )
+                    if (idx >= 0) name = cursor.getString(idx)
+                }
+            }
+        } catch (e: Exception) {
+            // fall through to the URI segment
+        }
+        val safeName = (name ?: uri.lastPathSegment ?: "import")
+            .substringAfterLast('/')
+            .replace(Regex("[\\/:*?\"<>|]"), "_")
+            .ifBlank { "import" }
+        val dir = File(
+            cacheDir,
+            "imports/" + System.currentTimeMillis() +
+                "-" + (uri.hashCode() and 0x7fffffff)
+        )
+        if (!dir.mkdirs() && !dir.isDirectory) return null
+        val out = File(dir, safeName)
+        return try {
+            val input = contentResolver.openInputStream(uri)
+                ?: return null
+            input.use { stream ->
+                out.outputStream().use { stream.copyTo(it) }
+            }
+            if (out.isFile) out else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Import copies are only a bridge into Gecko; drop day-old
+    // ones so the cache cannot grow without bound.
+    private fun pruneOldImports() {
+        try {
+            val root = File(cacheDir, "imports")
+            val cutoff = System.currentTimeMillis() - 86_400_000L
+            root.listFiles()?.forEach { dir ->
+                if (dir.lastModified() < cutoff) dir.deleteRecursively()
+            }
+        } catch (e: Exception) {
+            // best effort only
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -2611,13 +2832,60 @@ class MainActivity : Activity() {
             val clip = data.clipData
             if (clip != null) {
                 for (i in 0 until clip.itemCount) {
-                    uris.add(clip.getItemAt(i).uri)
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
                 }
             } else if (data.data != null) {
                 uris.add(data.data!!)
             }
             if (uris.isNotEmpty()) {
-                result.complete(prompt.confirm(applicationContext, uris.toTypedArray()))
+                if (prompt.type ==
+                    PromptDelegate.FilePrompt.Type.FOLDER
+                ) {
+                    result.complete(
+                        prompt.confirm(
+                            applicationContext, uris.toTypedArray()
+                        )
+                    )
+                    return
+                }
+                // v0.5.8, the preset-import root cause: GeckoView
+                // 158 FilePrompt.confirm resolves a content://
+                // URI only via an external-storage document id or
+                // the legacy _data column. A normal Android 13
+                // picker URI (Downloads/MediaStore/documents)
+                // resolves to null, so the page silently received
+                // no file at all. Copy each picked file into the
+                // app cache under its real display name (preset
+                // and character names come from the file name)
+                // and confirm file:// URIs, which Gecko always
+                // resolves — the same approach Fenix uses. Copy
+                // off the UI thread: a charx can be tens of MB.
+                val picked =
+                    if (prompt.type ==
+                        PromptDelegate.FilePrompt.Type.SINGLE
+                    ) uris.take(1) else uris
+                Thread {
+                    pruneOldImports()
+                    val files = picked.mapNotNull { copyPickedFile(it) }
+                    runOnUiThread {
+                        if (files.isNotEmpty()) {
+                            result.complete(
+                                prompt.confirm(
+                                    applicationContext,
+                                    files.map { Uri.fromFile(it) }
+                                        .toTypedArray()
+                                )
+                            )
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Could not read the chosen file.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            result.complete(prompt.dismiss())
+                        }
+                    }
+                }.start()
                 return
             }
         }
