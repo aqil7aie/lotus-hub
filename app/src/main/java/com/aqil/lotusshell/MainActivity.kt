@@ -12,7 +12,6 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowInsets
-import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
 import android.view.View
 import android.view.ViewConfiguration
@@ -378,12 +377,7 @@ import java.io.File
  * height and the composer stayed behind the keyboard (Aqil:
  * "the chat box does not rise"). The proven v0.5.6 manual
  * shrink is back: GeckoView bottom margin = IME height,
- * page offset below the black status bar, popup padded the
- * same way, and ONLY the IME inset is consumed so Gecko
- * cannot shrink/pan a second time. (5) SENT TEXT — the
- * Arabic IME composition is finished before a tap/Enter
- * reaches the page, so Neconyan clearing its textarea after
- * Send cannot be undone by a stale recommit.
+ * insets still forwarded unconsumed.
  * v0.5.4 (open URL + smaller zoom, Aqil's 2026-11-09
  * request): (1) the zoom button shrinks 48dp -> 36dp
  * (Aqil: the icon was a bit big); the +/- panel and the
@@ -436,7 +430,7 @@ import java.io.File
  */
 class MainActivity : Activity() {
     private lateinit var rootView: View
-    private lateinit var geckoView: LotusGeckoView
+    private lateinit var geckoView: GeckoView
     private lateinit var session: GeckoSession
     private lateinit var runtime: GeckoRuntime
     // v0.5.7 popups: window.open / target=_blank sessions stack
@@ -445,7 +439,7 @@ class MainActivity : Activity() {
     // then history, then the Hub — like a normal browser tab.
     private val popupStack = mutableListOf<GeckoSession>()
     private lateinit var popupOverlay: LinearLayout
-    private lateinit var popupGeckoView: LotusGeckoView
+    private lateinit var popupGeckoView: GeckoView
     private lateinit var popupDone: Button
     private val canGoBackBySession =
         mutableMapOf<GeckoSession, Boolean>()
@@ -506,14 +500,6 @@ class MainActivity : Activity() {
     // v0.5.6: current keyboard height, for keeping the floating
     // button/panel above the keyboard like a browser toolbar.
     private var imeBottomPx = 0
-    // v0.5.9: keyboard animation state. imeBottomPx is the
-    // height currently APPLIED to the layout (it moves frame
-    // by frame with the keyboard); imeTargetPx is where the
-    // keyboard will settle, from the final insets dispatch.
-    private var imeTargetPx = 0
-    private var imeAnimating = false
-    private var imeAnimationUpperPx = 0
-    private var safeTopPx = 0
     // v0.5.6 auth: the server whose card was opened, so its saved
     // pair can answer that origin's auth prompt — and only that
     // origin, only once per open (a wrong password must surface
@@ -965,64 +951,6 @@ class MainActivity : Activity() {
         )
     }
 
-    // v0.5.9: apply one keyboard-geometry frame. Called with
-    // the IME height for THIS frame — during the keyboard
-    // animation that is the animated height from
-    // WindowInsetsAnimation.onProgress, so the GeckoView
-    // bottom edge rides exactly on the keyboard's top edge
-    // while it slides. v0.5.8 applied only the final height
-    // from onApplyWindowInsets: opening shrank the page in
-    // one step before the keyboard arrived (grey unpainted
-    // band across the message while Gecko repainted the
-    // resized surface), and closing kept the full shrink
-    // until the keyboard was gone (black void under the
-    // composer, then a snap back to full-bleed). topPad is
-    // the status-bar offset, interpolated with the same
-    // fraction so the page top glides instead of jumping.
-    private fun applyKeyboardGeometry(imeBottom: Int, topPad: Int) {
-        imeBottomPx = imeBottom
-        val geckoParams = geckoView.layoutParams
-            as android.view.ViewGroup.MarginLayoutParams
-        if (geckoParams.bottomMargin != imeBottom ||
-            geckoParams.topMargin != topPad
-        ) {
-            geckoParams.bottomMargin = imeBottom
-            geckoParams.topMargin = topPad
-            geckoView.layoutParams = geckoParams
-        }
-        // Hub/Add Server: same top/bottom geometry, so its
-        // fields stay reachable and its top is never under
-        // the black status bar or a white strip.
-        if (hubView.paddingBottom != imeBottom ||
-            hubView.paddingTop != safeTopPx
-        ) {
-            hubView.setPadding(
-                hubView.paddingLeft,
-                safeTopPx,
-                hubView.paddingRight,
-                imeBottom
-            )
-        }
-        // Popup: DONE below the status bar, popup page above
-        // the keyboard (search/import fields in the library
-        // stay visible and tappable).
-        if (popupOverlay.paddingTop != topPad ||
-            popupOverlay.paddingBottom != imeBottom
-        ) {
-            popupOverlay.setPadding(0, topPad, 0, imeBottom)
-        }
-        if (urlBar.translationY != topPad.toFloat()) {
-            urlBar.translationY = topPad.toFloat()
-        }
-        if (zoomFab.visibility == View.VISIBLE) {
-            placeZoomFab()
-            // Panel reposition is layout work; during the
-            // keyboard animation the fab alone rides along
-            // and the panel settles on the final frame.
-            if (zoomPanelShown && !imeAnimating) showZoomPanel()
-        }
-    }
-
     // v0.4.6: the whole screen belongs to the app — status bar
     // (network, battery, clock) and navigation bar stay hidden so ST
     // gets every pixel. Sticky immersive: a swipe shows the bars
@@ -1073,8 +1001,7 @@ class MainActivity : Activity() {
             val controller = window.insetsController
             // Light icons on the black bars, never dark-on-light.
             controller?.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                0,
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             )
@@ -1109,48 +1036,6 @@ class MainActivity : Activity() {
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
                 )
         }
-    }
-
-    // Finish any Arabic IME composition before a tap reaches
-    // the page. Tapping Send must finalize the composing text
-    // first; otherwise Neconyan clears its textarea after
-    // sending and the keyboard recommits the stale composition,
-    // resurrecting the sent words in the composer.
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN &&
-            imeBottomPx > 0
-        ) {
-            if (::popupGeckoView.isInitialized &&
-                popupOverlay.visibility == View.VISIBLE
-            ) {
-                popupGeckoView.finishImeComposition()
-            } else if (::geckoView.isInitialized &&
-                geckoView.visibility == View.VISIBLE
-            ) {
-                geckoView.finishImeComposition()
-            }
-        }
-        return super.dispatchTouchEvent(event)
-    }
-
-    // Same guard for Enter-to-send from a hardware/IME key.
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN &&
-            (event.keyCode == KeyEvent.KEYCODE_ENTER ||
-                event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
-            imeBottomPx > 0
-        ) {
-            if (::popupGeckoView.isInitialized &&
-                popupOverlay.visibility == View.VISIBLE
-            ) {
-                popupGeckoView.finishImeComposition()
-            } else if (::geckoView.isInitialized &&
-                geckoView.visibility == View.VISIBLE
-            ) {
-                geckoView.finishImeComposition()
-            }
-        }
-        return super.dispatchKeyEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1213,7 +1098,6 @@ class MainActivity : Activity() {
         popupOverlay = findViewById(R.id.popupOverlay)
         popupGeckoView = findViewById(R.id.popupGeckoView)
         popupDone = findViewById(R.id.popupDone)
-        popupGeckoView.coverUntilFirstPaint(Color.BLACK)
         popupGeckoView.setBackgroundColor(Color.BLACK)
         // DONE closes the top popup layer, back to the opener
         // page exactly as it was underneath (Aqil's model from
@@ -1312,153 +1196,94 @@ class MainActivity : Activity() {
         // white band. Black is the only acceptable fallback.
         geckoView.setBackgroundColor(android.graphics.Color.BLACK)
 
-        // v0.5.9 keyboard geometry, one owner only, animated
-        // WITH the keyboard. The manual shrink is the
-        // mechanism Aqil proved in v0.5.6 (composer rises),
-        // while v0.5.7's trust in interactive-widget left the
-        // composer behind the keyboard because the popup
-        // GeckoView replaces Gecko's decor-root insets
-        // listener. So the views are shrunk here AND the IME
-        // inset is removed before the insets continue to
-        // Gecko: forwarding it as well made Gecko shrink/pan
-        // a second time, cutting the page top under a white
-        // strip. Status-bar/cutout insets still pass through.
-        // While the keyboard is open the real status bar is
-        // shown black (see enableImmersive) to cover the IME
-        // window's own light top strip, and the page is
-        // offset below it so nothing is cropped; when it
-        // closes both return to full-bleed immersive.
-        //
-        // v0.5.8 applied the FINAL keyboard height from
-        // onApplyWindowInsets in one step while the keyboard
-        // itself slides: opening shrank the page before the
-        // keyboard arrived (grey unpainted band across the
-        // message during Gecko's resize repaint), closing
-        // kept the full shrink until the keyboard was gone
-        // (black void under the composer, then a snap).
-        // Aqil's v0.5.8 video showed exactly that. Now the
-        // geometry follows WindowInsetsAnimation.onProgress
-        // frame by frame — same speed as the keyboard, no
-        // added delay, the composer rides the keyboard's top
-        // edge like a normal browser. The final insets
-        // dispatch only records the target while an animation
-        // runs; it must not snap the layout ahead of the
-        // keyboard. Non-animated changes (keyboard height
-        // change while open) still apply immediately.
+        // v0.5.7 keyboard, the Fenix way: Gecko handles it.
+        // 0.5.6 shrank the GeckoView by hand (bottomMargin) and
+        // CONSUMED the IME/system-bar/cutout insets so Gecko
+        // would not "also" react — but GeckoView registers its
+        // own insets listener on the decor root and receives the
+        // insets only AFTER child dispatch, so consumption told
+        // Gecko the keyboard height was 0. It then could not
+        // apply interactive-widget=resizes-content and fell back
+        // to panning the visual viewport: page top cut, white
+        // surface strip over it (Aqil's 2026-12-18 screenshot).
+        // Now: insets are forwarded UNCONSUMED, the view is NOT
+        // shrunk by hand, and adjustResize (mandatory for
+        // interactive-widget, per Mozilla) + Gecko's own IME
+        // handling shrink the LAYOUT viewport, so the fixed
+        // composer sits on the keyboard and the top stays put.
+        // This listener only observes: Hub form padding, zoom
+        // button placement, and re-hiding system bars the
+        // keyboard resurrects. Pre-30 phones keep adjustResize.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            rootView.setWindowInsetsAnimationCallback(
-                object : WindowInsetsAnimation.Callback(
-                    DISPATCH_MODE_CONTINUE_ON_SUBTREE
-                ) {
-                    override fun onPrepare(
-                        animation: WindowInsetsAnimation
-                    ) {
-                        if (animation.typeMask and
-                            WindowInsets.Type.ime() != 0
-                        ) {
-                            imeAnimating = true
-                        }
-                    }
-
-                    override fun onStart(
-                        animation: WindowInsetsAnimation,
-                        bounds: WindowInsetsAnimation.Bounds
-                    ): WindowInsetsAnimation.Bounds {
-                        if (animation.typeMask and
-                            WindowInsets.Type.ime() != 0
-                        ) {
-                            imeAnimationUpperPx =
-                                bounds.upperBound.bottom
-                            // Opening: show the black status
-                            // bar before the keyboard moves,
-                            // so its light top strip never
-                            // shows. Closing: it stays until
-                            // onEnd, covering the strip while
-                            // the page glides back up.
-                            if (imeBottomPx < imeAnimationUpperPx) {
-                                window.insetsController?.show(
-                                    WindowInsets.Type.statusBars()
-                                )
-                            }
-                        }
-                        return bounds
-                    }
-
-                    override fun onProgress(
-                        insets: WindowInsets,
-                        runningAnimations:
-                            MutableList<WindowInsetsAnimation>
-                    ): WindowInsets {
-                        val imeBottom = insets.getInsets(
-                            WindowInsets.Type.ime()
-                        ).bottom
-                        // Status-bar offset glides with the
-                        // same fraction as the keyboard, both
-                        // directions: ime/upper is 0 closed
-                        // and 1 fully open.
-                        val fraction = if (imeAnimationUpperPx > 0) {
-                            (imeBottom.toFloat() /
-                                imeAnimationUpperPx)
-                                .coerceIn(0f, 1f)
-                        } else if (imeBottom > 0) 1f else 0f
-                        applyKeyboardGeometry(
-                            imeBottom,
-                            (safeTopPx * fraction).toInt()
-                        )
-                        return insets
-                    }
-
-                    override fun onEnd(
-                        animation: WindowInsetsAnimation
-                    ) {
-                        if (animation.typeMask and
-                            WindowInsets.Type.ime() != 0
-                        ) {
-                            imeAnimating = false
-                            // Settle exactly on the target;
-                            // the final insets dispatch after
-                            // this applies the same values.
-                            applyKeyboardGeometry(
-                                imeTargetPx,
-                                if (imeTargetPx > 0) safeTopPx else 0
-                            )
-                            enableImmersive()
-                        }
-                    }
-                }
-            )
             rootView.setOnApplyWindowInsetsListener { _, insets ->
                 val imeBottom = insets.getInsets(
                     WindowInsets.Type.ime()
                 ).bottom
-                imeTargetPx = imeBottom
-                // Ignoring visibility: the status bar may still
-                // be hidden in this dispatch, but its height is
-                // needed now to place the page below it.
-                safeTopPx = insets.getInsetsIgnoringVisibility(
+                val imeWasOpen = imeBottomPx > 0
+                imeBottomPx = imeBottom
+                // v0.5.8: status bar follows the keyboard. Open:
+                // shown black, covering the IME window's own
+                // light strip (see enableImmersive). Closed:
+                // hidden again, full-bleed page. Only act on the
+                // transition, so the insets dispatch this causes
+                // cannot loop.
+                if ((imeBottom > 0) != imeWasOpen) {
+                    enableImmersive()
+                }
+                // v0.5.8 composer: shrink the GeckoView by the
+                // keyboard height (the v0.5.6 mechanism Aqil
+                // proved on his phone). v0.5.7 deleted this and
+                // trusted interactive-widget=resizes-content,
+                // but the popup GeckoView attaches after the
+                // main one and replaces the decor-root insets
+                // listener with its own, so the main session
+                // never receives the keyboard height and the
+                // composer stayed behind the keyboard. The view
+                // shrink resizes Gecko's viewport directly, so
+                // the fixed composer sits on the keyboard.
+                val geckoParams = geckoView.layoutParams
+                    as android.view.ViewGroup.MarginLayoutParams
+                if (geckoParams.bottomMargin != imeBottom) {
+                    geckoParams.bottomMargin = imeBottom
+                    geckoView.layoutParams = geckoParams
+                }
+                // Full-bleed page, safe Hub: the Hub keeps a
+                // manual top pad for the cutout/status area and
+                // bottom pad for the keyboard so its fields stay
+                // reachable; the page itself is Gecko's business.
+                val safeTop = insets.getInsets(
                     WindowInsets.Type.statusBars() or
                         WindowInsets.Type.displayCutout()
                 ).top
-                if (!imeAnimating) {
-                    // No animation running: apply at once
-                    // (first layout, height change while open).
-                    val imeWasOpen = imeBottomPx > 0
-                    applyKeyboardGeometry(
-                        imeBottom,
-                        if (imeBottom > 0) safeTopPx else 0
+                if (hubView.paddingBottom != imeBottom ||
+                    hubView.paddingTop != safeTop
+                ) {
+                    hubView.setPadding(
+                        hubView.paddingLeft,
+                        safeTop,
+                        hubView.paddingRight,
+                        imeBottom
                     )
-                    if ((imeBottom > 0) != imeWasOpen) {
-                        enableImmersive()
-                    }
                 }
-                // Consume ONLY the IME inset: the manual shrink
-                // above already resized the layout viewport.
-                WindowInsets.Builder(insets)
-                    .setInsets(
-                        WindowInsets.Type.ime(),
-                        android.graphics.Insets.NONE
-                    )
-                    .build()
+                // DONE and the URL bar sit at the very top; with
+                // the status bar shown over the keyboard they
+                // must start below it, never under it.
+                val topPad = if (imeBottom > 0) safeTop else 0
+                if (popupOverlay.paddingTop != topPad) {
+                    popupOverlay.setPadding(0, topPad, 0, 0)
+                }
+                if (urlBar.translationY != topPad.toFloat()) {
+                    urlBar.translationY = topPad.toFloat()
+                }
+                if (zoomFab.visibility == View.VISIBLE) {
+                    placeZoomFab()
+                    if (zoomPanelShown) showZoomPanel()
+                }
+                // Forward EVERYTHING unconsumed: Gecko's own
+                // decor-root listener runs after this dispatch
+                // and must see the real IME height, system bars
+                // and cutout to size its viewports correctly.
+                insets
             }
         }
 
