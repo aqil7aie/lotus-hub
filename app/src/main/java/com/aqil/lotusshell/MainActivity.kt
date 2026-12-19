@@ -328,6 +328,15 @@ import java.io.File
  * surface black, system bars are black (never transparent) and
  * re-hidden if the keyboard resurrects them. Extension ids
  * bumped again (bridge3/zoom3) so the forced scripts land.
+ * v0.5.11 (local-game fit-to-screen): Desktop 980 fitted by
+ * width only, so a 16:9 game stage in landscape on a ~20:9
+ * phone overflowed the height and lost a small important
+ * strip. zoom4 fits local (127.0.0.1) Desktop pages by BOTH
+ * dimensions when a fixed game stage overflows: layout width
+ * grows until the whole stage is visible at uniform scale,
+ * centred with bars, no crop/distortion. Remote/responsive/
+ * scrollable pages keep plain Desktop 980; keyboard behaviour
+ * is v0.5.10/v0.5.8 untouched.
  * Also v0.5.7 (popups, Aqil's 2026-12-18 screenshot: Neconyan
  * Character Library said "Popup blocked"): the shell never
  * implemented NavigationDelegate.onNewSession, whose default
@@ -1300,14 +1309,15 @@ class MainActivity : Activity() {
         // select script for the shared DOM attach flag, and a
         // stale winner posts taps to a dead port after
         // preventDefault — Aqil's provider select showed no
-        // options at all. Current ids (bridge4/zoom3) are kept.
+        // options at all. Current ids (bridge4/zoom4) are kept.
         val staleExtensionIds = setOf(
             "select-bridge@lotus-shell",
             "lotus-shell-bridge@lotus-shell",
             "lotus-shell-bridge2@lotus-shell",
             "lotus-shell-bridge3@lotus-shell",
             "lotus-shell-zoom@lotus-shell",
-            "lotus-shell-zoom2@lotus-shell"
+            "lotus-shell-zoom2@lotus-shell",
+            "lotus-shell-zoom3@lotus-shell"
         )
         runtime.webExtensionController.list().accept(
             { extensions ->
@@ -1342,7 +1352,7 @@ class MainActivity : Activity() {
         // id, so it installs cleanly on first 0.5.3 launch.
         runtime.webExtensionController.ensureBuiltIn(
             "resource://android/assets/zoom/",
-            "lotus-shell-zoom3@lotus-shell"
+            "lotus-shell-zoom4@lotus-shell"
         ).accept(
             { extension ->
                 extension?.let { ext ->
